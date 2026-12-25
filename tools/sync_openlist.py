@@ -139,6 +139,8 @@ class OpenList:
         self.baidu_token = None
         self.upload_api = "https://d.pcs.baidu.com"
         self._dirs = set()
+        import threading
+        self._lock = threading.RLock()
 
     def load_baidu_token(self):
         r = self.s.get(BASE_URL + "/api/admin/storage/list", params={"page": 1, "per_page": 10}, timeout=20).json()
@@ -161,14 +163,29 @@ class OpenList:
     def exists(self, path: str) -> bool:
         return self.get_file(path) is not None
 
-    def mkdir(self, path: str):
+    def mkdir(self, path: str) -> bool:
         if path in self._dirs:
-            return
+            return True
+        with self._lock:
+            if path in self._dirs:
+                return True
+            for _ in range(3):
+                try:
+                    r = self.s.post(BASE_URL + "/api/fs/mkdir", json={"path": path}, timeout=20)
+                    if r.status_code == 200 and r.json().get("code") == 200:
+                        self._dirs.add(path)
+                        return True
+                except Exception:
+                    pass
+                time.sleep(1)
+            return False
+
+    def refresh_dir(self, path: str):
+        """让 OpenList 重建目录缓存（百度直传的文件它自身不会感知）。"""
         try:
-            self.s.post(BASE_URL + "/api/fs/mkdir", json={"path": path}, timeout=20)
+            self.s.post(BASE_URL + "/api/fs/list", json={"path": path, "page": 1, "per_page": 300, "refresh": True}, timeout=30)
         except Exception:
             pass
-        self._dirs.add(path)
 
     def remove(self, path: str):
         try:
@@ -239,12 +256,13 @@ class OpenList:
         parent = ol_path.rsplit("/", 1)[0]
         self.mkdir(parent)
         size = os.path.getsize(local_file)
-        if size <= 80 * 1024 * 1024:
+        if size <= 45 * 1024 * 1024:
             with open(local_file, "rb") as f:
                 if self.put_small(ol_path, f.read()):
                     return
         baidu_path = BAIDU_ROOT + ol_path[len("/麦动"):]
         self.baidu_upload(local_file, baidu_path)
+        self.refresh_dir(parent)
 
 
 # --------------------------------------------------------------------------- 源站取址 / 下载
@@ -332,9 +350,15 @@ def sync_song(ol: OpenList, tables, kt_file: str, tid: str, filename: str, title
         if ext in ("ts", "ls", "kls") and not validate_ts(out_path):
             return "invalid-ts"
         ol.upload(out_path, ol_path)
-        if not ol.exists(ol_path):
-            return "upload-unverified"
-        return "ok %dMB via %s" % (os.path.getsize(out_path) // 1048576, cdn_host)
+        # 网盘/挂载索引存在最终一致性，重试数次再判定失败
+        parent = ol_path.rsplit("/", 1)[0]
+        for wait in (0, 2, 4, 6):
+            if wait:
+                time.sleep(wait)
+                ol.refresh_dir(parent)
+            if ol.exists(ol_path):
+                return "ok %dMB via %s" % (os.path.getsize(out_path) // 1048576, cdn_host)
+        return "upload-unverified"
     except Exception as e:
         return "error: %s" % str(e)[:120]
     finally:
@@ -352,6 +376,9 @@ def main():
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--playlist", action="store_true", help="优先同步歌单/榜单中的歌曲")
     ap.add_argument("--rank", action="store_true", help="同步全部榜单(type=2)歌曲去重后的合集")
+    ap.add_argument("--four", action="store_true", help="同步四大天王(张学友/刘德华/郭富城/黎明)歌曲")
+    ap.add_argument("--douyin", action="store_true", help="同步抖音相关歌单歌曲")
+    ap.add_argument("--red", action="store_true", help="同步红歌(革命/歌颂祖国/军旅)歌曲")
     ap.add_argument("--workers", type=int, default=1, help="并发同步数（--rank 时建议 2~3）")
     ap.add_argument("--max", type=int, default=0, help="最多处理前 N 首（0 不限）")
     ap.add_argument("--tid", action="append", default=[])
@@ -393,7 +420,36 @@ def main():
             if r:
                 rows.append(r)
     else:
-        if args.rank:
+        if args.four or args.douyin or args.red:
+            parts = []
+            if args.four:
+                parts.append(
+                    "select s.id, s.tid, s.filename, s.name, s.hot_score, 0 as pri from songs s"
+                    " join song_singer_relations r on r.song_id = s.id and r.deleted_at is null"
+                    " where s.deleted_at is null and r.singer_id in ("
+                    "  select id from singers where deleted_at is null and name in"
+                    "  ('张学友','刘德华','郭富城','黎明'))"
+                )
+            if args.douyin:
+                parts.append(
+                    "select s.id, s.tid, s.filename, s.name, s.hot_score, 1 as pri from songs s"
+                    " where s.deleted_at is null and s.id in ("
+                    "  select ps.song_id from playlist_songs ps join playlists p on p.id = ps.playlist_id"
+                    "  where p.deleted_at is null and ps.deleted_at is null and p.name like '%抖音%')"
+                )
+            if args.red:
+                parts.append(
+                    "select s.id, s.tid, s.filename, s.name, s.hot_score, 2 as pri from songs s"
+                    " where s.deleted_at is null and (s.tags_str like '%革命歌曲%'"
+                    "  or s.tags_str like '%歌颂祖国%' or s.tags_str like '%军旅歌曲%'"
+                    "  or s.tags_str like '%红歌%' or s.name like '%红歌%')"
+                )
+            cur.execute(
+                "select tid, filename, name from ("
+                + " union ".join(parts)
+                + ") t group by filename order by min(pri), max(hot_score) desc"
+            )
+        elif args.rank:
             cur.execute(
                 "select s.tid, s.filename, s.name from songs s where s.deleted_at is null and s.id in ("
                 "  select ps.song_id from playlist_songs ps join playlists p on p.id = ps.playlist_id"
