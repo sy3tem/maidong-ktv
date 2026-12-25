@@ -27,6 +27,10 @@ import java.util.Collections
  * 源站配置若变更，JS 可热更新而这里需要发版 —— 因此它**只作为兜底**：
  * WebView 可用时仍以 JS 为准（见 [SongApiClient.getSongDownloadUrl]）。
  */
+/** 占位/未授权提示片 CDN：wb66.cn（3.6 分钟试看）与 sk.ai679.cn（68 秒“设备未授权”）。 */
+fun isPlaceholderCdn(url: String): Boolean =
+    url.contains("wb66.cn", ignoreCase = true) || url.contains("ai679.cn", ignoreCase = true)
+
 object SongUrlResolver {
     private const val TAG = "SongUrlResolver"
 
@@ -119,10 +123,10 @@ object SongUrlResolver {
                     MiliLog.warn("NATIVE-SONG do.php 异常 源=$host ${it.javaClass.simpleName}: ${it.message}")
                     null
                 }
-            if (!url.isNullOrEmpty() && url.contains("wb66.cn", ignoreCase = true)) {
-                // wb66.cn 固定返回 3.6 分钟占位视频，换下一个源
-                lastDetail = "placeholder-wb66"
-                MiliLog.warn("NATIVE-SONG 占位源(wb66) 丢弃 编号=$musicno 源=$host")
+            if (!url.isNullOrEmpty() && isPlaceholderCdn(url)) {
+                // wb66.cn 固定返回 3.6 分钟占位视频；sk.ai679.cn 返回 68 秒“设备未授权”提示片，换下一个源
+                lastDetail = "placeholder-cdn"
+                MiliLog.warn("NATIVE-SONG 占位源(wb66/ai679) 丢弃 编号=$musicno 源=$host")
                 demote(host)
                 continue
             }

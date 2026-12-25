@@ -369,9 +369,9 @@
         }).then(function(data) {
           if (data && data.code === 200) {
             var songUrl = data.data || '';
-            if (songUrl && /wb66\.cn/i.test(songUrl)) {
-              // wb66.cn 固定返回 3.6 分钟占位视频(非真实歌曲)，丢弃并换下一个源。
-              state.hostDetail = 'placeholder-wb66';
+            if (songUrl && /(wb66\.cn|ai679\.cn)/i.test(songUrl)) {
+              // wb66.cn 固定返回 3.6 分钟占位视频；sk.ai679.cn 返回 68 秒“设备未授权”提示片，丢弃并换下一个源。
+              state.hostDetail = 'placeholder-cdn';
               self._log('Placeholder URL from ' + host + ' for ' + musicno + ', skip');
             } else if (songUrl && /^https?:\/\//i.test(songUrl)) {
               self._log('URL OK: ' + musicno + ' ls=' + ls + ' via ' + host);

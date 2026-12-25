@@ -40,6 +40,22 @@ DEVICE_SN = "112233445566"
 # 源站占位视频（所有歌都返回同一个 3.6 分钟试看片段），必须丢弃
 PLACEHOLDER_MD5 = "0334af9b62fa33184791cf44c4a0aa2c"
 PLACEHOLDER_SIZE = 18248220
+# sk.ai679.cn 间歇性返回“设备未授权无法下载歌曲”提示片（固定 68s / 7340272 字节），必须丢弃重试
+UNAUTH_MD5 = "3c10da4b24c3dbeb5ef02caf279e1eec"
+UNAUTH_SIZE = 7340272
+BAD_CDN_HOSTS = ("wb66.cn", "ai679.cn")
+
+
+def is_placeholder(path: str) -> bool:
+    """判断下载到的文件是否为占位/未授权提示片。"""
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return False
+    if size not in (PLACEHOLDER_SIZE, UNAUTH_SIZE):
+        return False
+    with open(path, "rb") as f:
+        return md5_hex(f.read()) in (PLACEHOLDER_MD5, UNAUTH_MD5)
 
 BLOCK_SIZE = 4 * 1024 * 1024
 UA = "ThunderSDK/4.1.3"
@@ -298,8 +314,8 @@ def source_request(url: str, timeout=0.0):
     return resp
 
 
-def resolve_source_url(tid: str, tries: int = 4):
-    """向源站取直链；跳过已知占位 CDN(wb66.cn)，返回 (url, host)。"""
+def resolve_source_url(tid: str, tries: int = 8):
+    """向源站取直链；跳过已知占位 CDN(wb66.cn 试看片 / ai679.cn 未授权提示片)，返回 (url, host)。"""
     for attempt in range(tries):
         host = SOURCE_HOSTS[(attempt + int(time.time())) % len(SOURCE_HOSTS)]
         try:
@@ -317,8 +333,8 @@ def resolve_source_url(tid: str, tries: int = 4):
             if not url:
                 continue
             cdn_host = urllib.parse.urlparse(url).hostname or ""
-            if "wb66.cn" in cdn_host:
-                # 该 CDN 固定返回 3.6 分钟占位片段，换源重试
+            if any(bad in cdn_host for bad in BAD_CDN_HOSTS):
+                # 占位 CDN（wb66 试看片 / ai679 未授权提示片），换源重试
                 time.sleep(0.3)
                 continue
             return url, cdn_host
@@ -353,15 +369,26 @@ def sync_song(ol: OpenList, tables, kt_file: str, tid: str, filename: str, title
     ol_path = song_ol_path(filename)
     if ol.exists(ol_path):
         return "skip"
-    url, cdn_host = resolve_source_url(tid)
-    if not url:
-        return "no-url"
     enc_path = os.path.join(workdir, filename + ".enc")
     out_path = os.path.join(workdir, filename)
     try:
-        size = download_file(url, enc_path)
-        if size == PLACEHOLDER_SIZE and md5_hex(open(enc_path, "rb").read()) == PLACEHOLDER_MD5:
-            return "placeholder"
+        cdn_host = ""
+        for attempt in range(3):
+            url, cdn_host = resolve_source_url(tid)
+            if not url:
+                return "no-url"
+            size = download_file(url, enc_path)
+            if is_placeholder(enc_path):
+                # 下载到占位/未授权提示片：丢弃并重新取址（换 CDN）
+                try:
+                    os.remove(enc_path)
+                except OSError:
+                    pass
+                time.sleep(0.5)
+                continue
+            break
+        else:
+            return "placeholder-unauth"
         ext = filename.rsplit(".", 1)[-1].lower() if "." in filename else "ts"
         if is_encrypted(enc_path, tables):
             if not decrypt_ts(enc_path, out_path, tables):

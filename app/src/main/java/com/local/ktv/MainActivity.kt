@@ -5451,10 +5451,10 @@ class MainActivity : AppCompatActivity() {
                 source = "OpenList"
             } else {
                 // 源站直链是加密 TS（THUNDERCRYP/HHCMUSECRYP 分片），直接交给播放器会花屏；
-                // wb66.cn 又固定返回 3.6 分钟占位视频，必须丢弃。未命中网盘时改走
-                // “下载 → 解密 → 本地播放”，保证画面正常（见下方 source 分支）。
+                // wb66.cn 固定返回 3.6 分钟占位视频，sk.ai679.cn 返回“设备未授权”68 秒提示片，必须丢弃。
+                // 未命中网盘时改走“下载 → 解密 → 本地播放”，保证画面正常（见下方 source 分支）。
                 val fallback = runCatching { getSongDownloadUrl(extractTid(song)) }.getOrNull().orEmpty()
-                url = if (fallback.contains("wb66.cn", ignoreCase = true)) "" else fallback
+                url = if (isPlaceholderCdn(fallback)) "" else fallback
                 source = "源站下载解密"
             }
             main.post {
