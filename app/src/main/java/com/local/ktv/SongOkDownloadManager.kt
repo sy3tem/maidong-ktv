@@ -20,8 +20,8 @@ object SongOkDownloadManager {
     const val MIN_VALID_FILE_SIZE = SongFileValidator.MIN_VALID_FILE_SIZE
     /** 网络恢复后最多自动重试几首（防止一次拉起过多并发下载）。 */
     private const val MAX_NETWORK_RETRY = 8
-    private const val MAX_RETRY_COUNT = 3
-    private const val STALL_TIMEOUT_MS = 25_000L
+    private const val MAX_RETRY_COUNT = 6
+    private const val STALL_TIMEOUT_MS = 60_000L
 
     interface DownloadCallback {
         fun onDownloadStart(song: Song)
@@ -209,17 +209,32 @@ object SongOkDownloadManager {
         }
     }
 
-    private fun startDownloadTask(song: Song, url: String, callback: DownloadCallback?, attempt: Int) {
+    private fun startDownloadTask(
+        song: Song,
+        url: String,
+        callback: DownloadCallback?,
+        attempt: Int,
+        resetPartial: Boolean = false,
+    ) {
         val key = songKey(song)
         val target = getLocalFile(song)
         val partial = File(target.parentFile, "${target.name}.download")
         target.parentFile?.mkdirs()
-        if (attempt > 0) partial.delete()
-        val task = OkDownloadTask.Builder(url, partial.parentFile!!)
+        // 续传：同 URL 重试时保留 .download 与断点记录，OkDownload 会从已下载位置继续；
+        // 只有换源刷新地址或文件已损坏时才清掉旧分片，避免每次超时都从头下载。
+        if (attempt > 0 && resetPartial) {
+            partial.delete()
+            File(partial.parentFile, "${partial.name}.decrypted").delete()
+        }
+        val builder = OkDownloadTask.Builder(url, partial.parentFile!!)
             .setFilename(partial.name)
             .setPassIfAlreadyCompleted(false)
+            .setConnectionCount(1)
+            .setPreAllocateLength(false)
             .setMinIntervalMillisCallbackProcess(250)
-            .build()
+        builder.addHeader("User-Agent", "ThunderSDK/4.1.3")
+        builder.addHeader("Accept", "*/*")
+        val task = builder.build()
         tasks[key] = task
         pending.remove(key)
         callback?.let { callbacks[key] = it }
@@ -248,6 +263,7 @@ object SongOkDownloadManager {
 
             override fun downloadFromBeginning(task: OkDownloadTask, info: BreakpointInfo, cause: ResumeFailedCause) {
                 totalLengths[key] = info.totalLength
+                downloaded.set(0)
             }
 
             override fun downloadFromBreakpoint(task: OkDownloadTask, info: BreakpointInfo) {
@@ -259,9 +275,12 @@ object SongOkDownloadManager {
                 if (increaseBytes > 0) lastActivityAt.set(System.currentTimeMillis())
                 val total = totalLengths[key] ?: return
                 if (total <= 0) return
-                val value = (downloaded.addAndGet(increaseBytes) * 100 / total).toInt().coerceIn(0, 98)
-                progress[key] = value
-                callbacks[key]?.onDownloadProgress(song, value)
+                // 下载中最高显示 99%，最后 1% 留给落盘/解密/校验，避免长时间停在 98% 让人误以为卡死。
+                val value = (downloaded.addAndGet(increaseBytes) * 100 / total).toInt().coerceIn(0, 99)
+                if (progress[key] != value) {
+                    progress[key] = value
+                    callbacks[key]?.onDownloadProgress(song, value)
+                }
             }
 
             override fun taskEnd(task: OkDownloadTask, cause: EndCause, realCause: Exception?) {
@@ -271,11 +290,21 @@ object SongOkDownloadManager {
                 val forcedReason = forcedRetryReasons.remove(key)
                 if (manuallyCanceled.remove(key)) return
                 if (cause != EndCause.COMPLETED) {
-                    val retryable = forcedReason != null || cause != EndCause.CANCELED
+                    val needNewUrl = httpResponseCode == 401 || httpResponseCode == 403 ||
+                        httpResponseCode == 404 || httpResponseCode == 410 || httpResponseCode == 416
+                    val retryable = forcedReason != null || cause != EndCause.CANCELED || needNewUrl
                     if (retryable && attempt < MAX_RETRY_COUNT) {
-                        clearBrokenDownload(task, target)
                         val response = if (httpResponseCode > 0) " HTTP $httpResponseCode" else ""
-                        retry(song, cb, attempt + 1, forcedReason ?: "${cause.name}$response")
+                        if (needNewUrl) {
+                            // 地址过期/被源站拒绝：清掉断点和分片，换新地址从头下。
+                            clearBrokenDownload(task, target)
+                        }
+                        // 其余情况保留分片，同 URL 续传（OkDownload 自动带 Range 从断点继续）。
+                        retry(
+                            song, cb, attempt + 1,
+                            forcedReason ?: "${cause.name}$response",
+                            refreshUrl = needNewUrl,
+                        )
                     } else {
                         pending.remove(key)
                         progress.remove(key)
@@ -283,7 +312,10 @@ object SongOkDownloadManager {
                             networkFailed[key] = song
                             Log.w(TAG, "download failed by network: ${song.title} (${cause.name})")
                         }
-                        cb?.onDownloadFailed(song, cause.name + (realCause?.message?.let { ": $it" } ?: ""))
+                        cb?.onDownloadFailed(
+                            song,
+                            humanizeError(cause, realCause, httpResponseCode, forcedReason),
+                        )
                     }
                     return
                 }
@@ -309,7 +341,7 @@ object SongOkDownloadManager {
             if (!downloadedFile.exists() || downloadedFile.length() < MIN_VALID_FILE_SIZE) {
                 val size = downloadedFile.takeIf(File::exists)?.length() ?: 0L
                 clearBrokenDownload(task, target)
-                retryOrFail(song, callback, attempt, "file too small: $size", "下载文件异常，已自动清理")
+                retryOrFail(song, callback, attempt, "file too small: $size", "下载文件异常，已自动清理", refreshUrl = true)
                 return
             }
             if (TsDecryptor.isEncrypted(downloadedFile)) {
@@ -319,7 +351,7 @@ object SongOkDownloadManager {
                 val replaced = decryptedOk && downloadedFile.delete() && decrypted.renameTo(downloadedFile)
                 if (!replaced) {
                     clearBrokenDownload(task, target)
-                    retryOrFail(song, callback, attempt, "decrypt failed", "歌曲解密失败，异常文件已删除")
+                    retryOrFail(song, callback, attempt, "decrypt failed", "歌曲解密失败，异常文件已删除", refreshUrl = true)
                     return
                 }
                 downloadedFile = task.file ?: partial
@@ -348,7 +380,7 @@ object SongOkDownloadManager {
             }
             if (!downloadedFile.renameTo(target)) {
                 clearBrokenDownload(task, target)
-                retryOrFail(song, callback, attempt, "rename failed", "下载文件落盘失败")
+                retryOrFail(song, callback, attempt, "rename failed", "下载文件落盘失败", refreshUrl = true)
                 return
             }
             pending.remove(key)
@@ -360,7 +392,7 @@ object SongOkDownloadManager {
         } catch (error: Throwable) {
             Log.e(TAG, "Finalizing download failed: ${song.title}", error)
             clearBrokenDownload(task, target)
-            retryOrFail(song, callback, attempt, error.message ?: "finalize failed", "下载文件处理失败")
+            retryOrFail(song, callback, attempt, error.message ?: "finalize failed", "下载文件处理失败", refreshUrl = true)
         }
     }
 
@@ -370,9 +402,10 @@ object SongOkDownloadManager {
         attempt: Int,
         reason: String,
         terminalMessage: String,
+        refreshUrl: Boolean = true,
     ) {
         if (attempt < MAX_RETRY_COUNT) {
-            retry(song, callback, attempt + 1, reason)
+            retry(song, callback, attempt + 1, reason, refreshUrl)
         } else {
             val key = songKey(song)
             pending.remove(key)
@@ -408,29 +441,62 @@ object SongOkDownloadManager {
         File(partial.parentFile, "${partial.name}.decrypted").delete()
     }
 
-    private fun retry(song: Song, callback: DownloadCallback?, attempt: Int, reason: String) {
-        Log.w(TAG, "Retrying ${song.title}, attempt=$attempt, reason=$reason")
+    private fun retry(
+        song: Song,
+        callback: DownloadCallback?,
+        attempt: Int,
+        reason: String,
+        refreshUrl: Boolean = false,
+    ) {
+        Log.w(TAG, "Retrying ${song.title}, attempt=$attempt, refreshUrl=$refreshUrl, reason=$reason")
         val key = songKey(song)
         pending.add(key)
-        progress[key] = 0
-        callback?.onDownloadProgress(song, 0)
-        song.downloadUrl = null
-        SongApiClient.clearTokenCache()
+        // 续传时保留当前百分比（服务端已下载部分仍在）；换地址重下才归零。
+        val resumeProgress = if (refreshUrl) 0 else (progress[key] ?: 0)
+        progress[key] = resumeProgress
+        callback?.onDownloadProgress(song, resumeProgress)
+        if (refreshUrl) {
+            song.downloadUrl = null
+            SongApiClient.clearTokenCache()
+        }
         io.execute {
             Thread.sleep((attempt * 750L).coerceAtMost(2_250L))
-            val url = runCatching { buildDownloadUrl(song, forceRefresh = true) }.getOrDefault("")
+            val existingUrl = if (!refreshUrl) song.downloadUrl?.takeIf { it.isNotBlank() } else null
+            val url = existingUrl
+                ?: runCatching { buildDownloadUrl(song, forceRefresh = true) }.getOrDefault("")
             if (url.isEmpty()) {
                 if (attempt < MAX_RETRY_COUNT) {
-                    retry(song, callback, attempt + 1, "refresh download URL failed")
+                    retry(song, callback, attempt + 1, "refresh download URL failed", refreshUrl = true)
                 } else {
                     pending.remove(key)
                     progress.remove(key)
                     callback?.onDownloadFailed(song, "刷新下载地址失败")
                 }
             } else {
-                startDownloadTask(song, url, callback, attempt)
+                startDownloadTask(
+                    song, url, callback, attempt,
+                    resetPartial = refreshUrl || existingUrl == null,
+                )
             }
         }
+    }
+
+    /** 把底层的 CANCELED/ERROR 等技术错误翻译成用户能看懂的原因。 */
+    private fun humanizeError(
+        cause: EndCause,
+        realCause: Exception?,
+        httpResponseCode: Int,
+        forcedReason: String?,
+    ): String = when {
+        httpResponseCode == 401 || httpResponseCode == 403 ->
+            "歌曲源拒绝访问（HTTP $httpResponseCode）"
+        httpResponseCode == 404 || httpResponseCode == 410 || httpResponseCode == 416 ->
+            "歌曲源已失效（HTTP $httpResponseCode）"
+        forcedReason != null || cause == EndCause.CANCELED ->
+            "下载长时间无进度，已自动重试 $MAX_RETRY_COUNT 次仍失败"
+        cause == EndCause.ERROR -> realCause?.message?.takeIf { it.isNotBlank() }?.let { "网络中断：$it" }
+            ?: "网络中断，已自动重试 $MAX_RETRY_COUNT 次仍失败"
+        else -> cause.name + (realCause?.message?.let { ": $it" } ?: "")
     }
 
     /** 因网络原因失败的歌曲（网络恢复后自动重试一次）。 */

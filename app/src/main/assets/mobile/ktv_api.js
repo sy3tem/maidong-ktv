@@ -27,6 +27,9 @@
     VER:     '4',
     // 歌曲源(唯一; 运行时按可用性自动排序, 解析失败的源沉底)。
     HOSTS:   [
+      'http://z.w345.my',
+      'http://w.w345.my:66',
+      'http://desktok.top',
       'http://zk.ktv1.top:6677',
     ],
     MWS:     'https://mws.cherryonline.cn',

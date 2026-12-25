@@ -457,6 +457,15 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 手机横屏时挖孔/刘海位于屏幕一侧，沉浸式下会盖住顶部 logo 等控件。
+        // 禁止内容进入挖孔区（TV/投影无挖孔，不受影响）；targetSdk 35 下系统强制边到边，
+        // 必须显式声明 NEVER 才能保证内容不被 cutout 遮挡。
+        if (Build.VERSION.SDK_INT >= 28) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_NEVER
+            }
+        }
         getWindow().getDecorView().setSystemUiVisibility(
             (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                     or View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -920,8 +929,23 @@ class MainActivity : AppCompatActivity() {
                 frame.layoutParams = this
             }
         }
-        findViewById<LinearLayout?>(R.id.main_layout)?.setPadding(dp(12), dp(10), dp(12), dp(8))
-        findViewById<LinearLayout?>(R.id.home_layout)?.setPadding(dp(12), dp(10), dp(12), dp(8))
+        findViewById<LinearLayout?>(R.id.main_layout)?.setPadding(dp(12), dp(10), dp(14), dp(14))
+        findViewById<LinearLayout?>(R.id.home_layout)?.setPadding(dp(12), dp(10), dp(14), dp(12))
+        // 底部分页栏: 右侧/底部多留一点安全边距，避免"下一页"按钮在窄屏上贴住屏幕
+        // 右下角(被圆角/手势区裁切)。
+        findViewById<View?>(R.id.browse_pagination)?.apply {
+            setPadding(dp(8), 0, dp(14), 0)
+            layoutParams = layoutParams.apply {
+                height = dp(34)
+                if (this is LinearLayout.LayoutParams) bottomMargin = dp(2)
+            }
+        }
+        findViewById<TextView?>(R.id.btn_prev_page)?.apply {
+            layoutParams = layoutParams.apply { width = dp(84); height = dp(32) }
+        }
+        findViewById<TextView?>(R.id.btn_next_page)?.apply {
+            layoutParams = layoutParams.apply { width = dp(84); height = dp(32) }
+        }
         findViewById<LinearLayout?>(R.id.left_column)?.let { left ->
             val desiredWidthDp = (widthDp * 0.34f).toInt().coerceIn(230, 340)
             left.layoutParams = left.layoutParams.apply { width = dp(desiredWidthDp) }
@@ -5342,15 +5366,8 @@ class MainActivity : AppCompatActivity() {
             if (hasPlayableLocalFile(song)) {
                 playLocalFile(song)
             } else {
-                playbackPreparing = true
-                // 统一使用支持断点续传和下载地址重试的下载管理器。
-                if (isDownloading(song)) {
-                    showDownloadProgressFor(song)
-                    return
-                }
-                toast("加载中: " + song.title + "...")
-                showDownloadProgressFor(song)
-                startDownloadAndPlay(song)
+                // 点歌改为在线播放：优先 OpenList 直链，未命中再回退源站直链，不再下载到本地。
+                startOnlinePlayback(song, playbackGeneration)
             }
         } catch (e: Exception) {
             toast("播放失败：" + e.message)
@@ -5363,7 +5380,7 @@ class MainActivity : AppCompatActivity() {
             val localPath = song.path
             if (localPath.isNullOrEmpty()) {
                 playbackPreparing = false
-                startDownloadAndPlay(song)
+                startOnlinePlayback(song, playbackGeneration)
                 return
             }
             val f = File(localPath)
@@ -5372,8 +5389,8 @@ class MainActivity : AppCompatActivity() {
                 Log.w(TAG, "Invalid local file: ${song.path}, ${inspection.reason}")
                 if (f.exists()) runCatching { f.delete() }
                 song.path = null
-                toast("本地文件丢失，重新下载...")
-                startDownloadAndPlay(song)
+                toast("本地文件已失效，改为在线播放")
+                startOnlinePlayback(song, playbackGeneration)
                 return
             }
             Log.i(
@@ -5392,6 +5409,79 @@ class MainActivity : AppCompatActivity() {
             Log.e(TAG, "playLocalFile error: " + e.message, e)
             toast("播放失败")
         }
+    }
+
+    /**
+     * 在线播放：不落地本地文件。
+     *
+     * 取址顺序：
+     *   1) OpenList（pan.admin90.com）`/麦动/songs/<后两位>/<filename>` 的签名直链；
+     *   2) 未命中或请求失败时回退到歌曲源站直链。
+     * ijkplayer 原生支持 HTTP MPEG-TS 流式播放，因此无需像旧逻辑那样先整首下载。
+     */
+    private fun startOnlinePlayback(song: Song, generation: Long, retry: Boolean = false) {
+        playbackPreparing = true
+        downloadUiSongKey = stableId(song)
+        main.removeCallbacks(downloadUiHideRunnable)
+        downloadProgressContainer?.visibility = View.VISIBLE
+        downloadProgressContainer?.bringToFront()
+        textDownloadStatus?.apply {
+            setTextColor(downloadUiOkColor)
+            text = (if (retry) "重新连接：" else "正在缓冲：") + song.title
+        }
+        textDownloadSpeed?.text = "正在解析在线地址…"
+        downloadProgressBar?.progress = 0
+        downloadProgressBar?.visibility = View.VISIBLE
+        io.execute {
+            if (generation != playbackGeneration || currentSong?.equals(song) != true) return@execute
+            val openListUrl = runCatching { OpenListClient.resolveSongUrl(song) }.getOrNull()
+            val url: String
+            val source: String
+            if (!openListUrl.isNullOrBlank()) {
+                url = openListUrl
+                source = "OpenList"
+            } else {
+                url = runCatching { getSongDownloadUrl(extractTid(song)) }.getOrNull().orEmpty()
+                source = "源站"
+            }
+            main.post {
+                if (generation != playbackGeneration || currentSong?.equals(song) != true) return@post
+                if (url.isBlank()) {
+                    playbackPreparing = false
+                    playbackGenerationPathFail(song)
+                    return@post
+                }
+                textDownloadStatus?.apply {
+                    setTextColor(downloadUiOkColor)
+                    text = "正在缓冲：" + song.title
+                }
+                textDownloadSpeed?.text = "来源：$source · 在线播放"
+                MiliLog.info(
+                    "PLAY-ONLINE id=${extractTid(song)} title=${song.title} source=$source",
+                )
+                try {
+                    player!!.stopPlayback()
+                    setupPlayerListeners(song, 0, generation)
+                    player!!.setVideoURI(Uri.parse(url))
+                    if (playWhenPrepared) player!!.start()
+                } catch (e: Exception) {
+                    playbackPreparing = false
+                    showDownloadFailed(song, "在线播放失败：" + (e.message ?: "未知错误"))
+                }
+            }
+        }
+    }
+
+    private fun playbackGenerationPathFail(song: Song) {
+        showDownloadFailed(song, "OpenList 未收录且源站取址失败")
+        MiliLog.error("PLAY-ONLINE-FAIL id=${extractTid(song)} title=${song.title}")
+        songRetryCount = 0
+        main.postDelayed({
+            if (currentSong?.equals(song) == true) {
+                hideDownloadProgress()
+                playNext()
+            }
+        }, 2_400L)
     }
 
     /**
@@ -5511,29 +5601,73 @@ class MainActivity : AppCompatActivity() {
             override fun onDownloadFailed(s: Song, error: String) {
                 MiliLog.error("DL-FAIL id=${extractTid(s)} title=${s.title} $error")
                 main.post(Runnable {
-                    hideDownloadProgress()
+                    showDownloadFailed(s, error)
                     toast("下载失败: " + error)
                 })
             }
         })
     }
 
-    private fun showDownloadProgressFor(song: Song) {
-        if (downloadProgressContainer != null) downloadProgressContainer!!.setVisibility(View.VISIBLE)
-        if (textDownloadStatus != null) textDownloadStatus!!.setText("下载中: " + song.title)
-        if (textDownloadSpeed != null) textDownloadSpeed!!.setText("")
-        if (downloadProgressBar != null) downloadProgressBar!!.setProgress(0)
+    /**
+     * 该歌曲的下载进度是否要展示在浮层里。
+     * 点歌触发的前置下载(pendingQueue)与当前播放曲目都算 —— 用户点歌后
+     * 不管在排行榜还是首页都能立刻看到"正在下载 xx%"，不再只看到已点数量不动。
+     */
+    private fun shouldTrackDownloadUi(song: Song): Boolean {
+        val key = stableId(song)
+        val active = downloadUiSongKey
+        // 浮层同一时刻只跟一首歌（最近点的那首）；其它并发下载的进度只在列表行内展示，
+        // 不来回抢浮层。
+        if (active != null) return active == key
+        return currentSong?.equals(song) == true || pendingQueueSongIds.contains(key)
     }
 
-    private fun updateDownloadProgress(song: Song?, progress: Int) {
-        if (downloadProgressContainer != null) downloadProgressContainer!!.setVisibility(View.VISIBLE)
-        if (textDownloadStatus != null) textDownloadStatus!!.setText("下载: " + (if (song != null) song.title else "") + " " + progress + "%")
-        if (textDownloadSpeed != null) textDownloadSpeed!!.setText(progress.toString() + "%")
-        if (downloadProgressBar != null) downloadProgressBar!!.setProgress(progress)
+    private fun showDownloadProgressFor(song: Song) {
+        downloadUiSongKey = stableId(song)
+        main.removeCallbacks(downloadUiHideRunnable)
+        downloadProgressContainer?.visibility = View.VISIBLE
+        downloadProgressContainer?.bringToFront()
+        textDownloadStatus?.apply {
+            setTextColor(downloadUiOkColor)
+            text = "正在下载：${song.title}"
+        }
+        textDownloadSpeed?.text = "正在获取播放地址…"
+        downloadProgressBar?.progress = 0
+        downloadProgressBar?.visibility = View.VISIBLE
+    }
+
+    private fun updateDownloadProgress(song: Song?, progress: Int, detail: String? = null) {
+        main.removeCallbacks(downloadUiHideRunnable)
+        downloadProgressContainer?.visibility = View.VISIBLE
+        downloadProgressContainer?.bringToFront()
+        textDownloadStatus?.apply {
+            setTextColor(downloadUiOkColor)
+            text = "正在下载：${song?.title.orEmpty()}  $progress%"
+        }
+        val source = SongApiClient.lastSongSourceHost()
+            .removePrefix("http://").removePrefix("https://").trimEnd('/')
+        textDownloadSpeed?.text = detail ?: if (source.isNotEmpty()) "来源：$source" else ""
+        downloadProgressBar?.progress = progress
+    }
+
+    /** 下载失败时保留横幅并把具体原因显示出来（6 秒后自动隐藏），避免一闪而过的 toast 看不清。 */
+    private fun showDownloadFailed(song: Song, error: String) {
+        downloadUiSongKey = null
+        main.removeCallbacks(downloadUiHideRunnable)
+        downloadProgressContainer?.visibility = View.VISIBLE
+        downloadProgressContainer?.bringToFront()
+        textDownloadStatus?.apply {
+            setTextColor(downloadUiFailColor)
+            text = "下载失败：${song.title}"
+        }
+        textDownloadSpeed?.text = error.ifBlank { "未知原因" }
+        main.postDelayed(downloadUiHideRunnable, 6_000L)
     }
 
     private fun hideDownloadProgress() {
-        if (downloadProgressContainer != null) downloadProgressContainer!!.setVisibility(View.GONE)
+        downloadUiSongKey = null
+        main.removeCallbacks(downloadUiHideRunnable)
+        downloadProgressContainer?.visibility = View.GONE
     }
 
     private fun setupPlayerListeners(song: Song?, startPositionMs: Int = 0, generation: Long = playbackGeneration) {
@@ -5550,6 +5684,7 @@ class MainActivity : AppCompatActivity() {
                 startVocalIfReady()
             }
             updateBottomBar(song, playWhenPrepared)
+            if (song != null && downloadUiSongKey == stableId(song)) hideDownloadProgress()
             if (startPositionMs <= 0) showSongIntro(song)
             persistRuntimeState()
         })
@@ -5571,15 +5706,21 @@ class MainActivity : AppCompatActivity() {
                 "PLAY-ERR id=${song?.let(::extractTid)} title=${song?.title} what=$what extra=$extra" +
                     (if (hasPlayableLocalFile(song)) " local" else " stream"),
             )
-            if (songRetryCount < 2 && song != null && hasPlayableLocalFile(song)) {
+            if (songRetryCount < 2 && song != null) {
                 songRetryCount++
                 val retry = songRetryCount
                 main.postDelayed(Runnable {
+                    if (generation != playbackGeneration || currentSong?.equals(song) != true) return@Runnable
                     toast("播放重试 " + retry + "/2")
-                    playLocalFile(song)
+                    if (hasPlayableLocalFile(song)) playLocalFile(song)
+                    else startOnlinePlayback(song, generation, retry = true)
                 }, 700L * retry)
             } else {
                 songRetryCount = 0
+                if (song != null) {
+                    showDownloadFailed(song, "在线播放失败，已自动切到下一首")
+                    main.postDelayed({ hideDownloadProgress() }, 2_500L)
+                }
                 main.post(Runnable { this.playNext() })
             }
             true
@@ -5697,7 +5838,7 @@ class MainActivity : AppCompatActivity() {
                     task.progress = 0
                     refreshSongAdapter()
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, 0)
+                    if (shouldTrackDownloadUi(song)) updateDownloadProgress(song, 0, "已连接，开始下载")
                 })
             }
 
@@ -5713,8 +5854,13 @@ class MainActivity : AppCompatActivity() {
                             break
                         }
                     }
+                    val now = android.os.SystemClock.uptimeMillis()
+                    if (now - lastDownloadRowRefreshAt >= 400L) {
+                        lastDownloadRowRefreshAt = now
+                        refreshSongAdapter()
+                    }
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true && playbackPreparing) updateDownloadProgress(song, progress)
+                    if (shouldTrackDownloadUi(song)) updateDownloadProgress(song, progress)
                 })
             }
 
@@ -5742,7 +5888,9 @@ class MainActivity : AppCompatActivity() {
                     )
                     if (shouldAddToQueue) addReadySongToQueue(song)
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true && playbackPreparing) hideDownloadProgress()
+                    if (downloadUiSongKey == stableId(song) ||
+                        (currentSong?.equals(song) == true && playbackPreparing)
+                    ) hideDownloadProgress()
                     if (!shouldAddToQueue && currentSong?.equals(song) == true && playbackPreparing) {
                         switchToLocalPlayback(song)
                     }
@@ -5757,6 +5905,8 @@ class MainActivity : AppCompatActivity() {
                 }
                 main.post(Runnable {
                     val wasPendingQueue = pendingQueueSongIds.remove(stableId(song))
+                    val tracked = wasPendingQueue || currentSong?.equals(song) == true ||
+                        downloadUiSongKey == stableId(song)
                     if (currentSong != null && currentSong!!.equals(song)) playbackPreparing = false
                     for (task in downloads) {
                         if (task.song === song || task.song.id != null && task.song.id == song.id) {
@@ -5766,7 +5916,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     refreshSongAdapter()
                     if (currentTabIndex == 6) loadDownloadedList()
-                    if (currentSong?.equals(song) == true) hideDownloadProgress()
+                    if (tracked) showDownloadFailed(song, error)
                     if (wasPendingQueue) toast("下载失败，未加入已点：${song.title}")
                 })
             }
@@ -6886,6 +7036,17 @@ class MainActivity : AppCompatActivity() {
     /** 下载进度条  */
     private var downloadProgressBar: ProgressBar? = null
 
+    /** 当前下载进度浮层正在追踪的歌曲 key（点歌触发下载即展示，不限当前播放曲目）。 */
+    @Volatile private var downloadUiSongKey: String? = null
+    private val downloadUiHideRunnable = Runnable {
+        if (downloadUiSongKey == null) downloadProgressContainer?.visibility = View.GONE
+    }
+    private val downloadUiOkColor = Color.rgb(39, 204, 164)
+    private val downloadUiFailColor = Color.rgb(255, 107, 107)
+
+    /** 行内下载百分比刷新节流（okdownload 每 250ms 回调一次，整表重建过频会闪/抢焦点）。 */
+    private var lastDownloadRowRefreshAt = 0L
+
     /** Tab 容器  */
     private var tabContainer: LinearLayout? = null
 
@@ -7187,6 +7348,14 @@ class MainActivity : AppCompatActivity() {
         installHomePlayerAspectGuard()
         textDownloadSpeed = findViewById<TextView?>(R.id.text_download_speed)
         downloadProgressContainer = findViewById<LinearLayout?>(R.id.download_progress_container)
+        downloadProgressContainer?.let { banner ->
+            val lp = banner.layoutParams as? FrameLayout.LayoutParams
+            if (lp != null) {
+                lp.gravity = Gravity.TOP
+                lp.topMargin = chromeBarHeight()
+                banner.layoutParams = lp
+            }
+        }
         textDownloadStatus = findViewById<TextView?>(R.id.text_download_status)
         downloadProgressBar = findViewById<ProgressBar?>(R.id.download_progress_bar)
         tabContainer = findViewById<LinearLayout?>(R.id.tab_container)
@@ -7593,6 +7762,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateContentFrameMargins(top: Int, bottom: Int) {
+        // 下载横幅始终贴在顶栏正下方；顶栏高度变化（紧凑模式）时同步跟随。
+        downloadProgressContainer?.let { banner ->
+            val lp = banner.layoutParams as? FrameLayout.LayoutParams
+            if (lp != null && lp.topMargin != top) {
+                lp.topMargin = top
+                banner.layoutParams = lp
+            }
+        }
         val frame = contentFrame ?: return
         val params = frame.layoutParams as? FrameLayout.LayoutParams ?: return
         if (params.topMargin == top && params.bottomMargin == bottom) return
@@ -8474,29 +8651,42 @@ class MainActivity : AppCompatActivity() {
         }
         grid.removeAllViews()
         val rowH = (grid.height - dp(18)) / 3
-        val iconSize = when {
-            rowH >= dp(64) -> dp(42)
-            rowH >= dp(52) -> dp(30)
-            rowH > 0 -> dp(24)
-            else -> dp(if (compactUi) 30 else 42)
+        // 图标尺寸必须给文字和行内边距留出空间：原来 rowH=42dp 时仍用 24dp 图标 + 12sp 文字，
+        // 总高超过格子高度，文字下半截被 GridLayout 直接裁掉。现按「行高 - 文字高度 - 间距」反推图标。
+        val labelSp = when {
+            rowH >= dp(64) -> 14f
+            rowH >= dp(54) -> 12f
+            rowH >= dp(44) -> 11f
+            rowH >= dp(36) -> 10f
+            else -> 9f
         }
-        val labelSp = if (iconSize >= dp(42)) 14f else 12f
+        val iconSize = when {
+            rowH >= dp(64) -> dp(40)
+            else -> (rowH - dp((labelSp * 1.55f).toInt()) - dp(7)).coerceIn(0, dp(32))
+        }
+        val showIcon = iconSize >= dp(14)
+        if (grid.paddingTop > dp(4)) grid.setPadding(grid.paddingLeft, dp(4), grid.paddingRight, grid.paddingBottom)
         currentCategories.take(9).forEachIndexed { index, title ->
             val tile = TextView(this).apply {
                 text = title
                 textSize = labelSp
                 setTextColor(Color.WHITE)
                 gravity = Gravity.CENTER
+                includeFontPadding = false
+                maxLines = 1
+                setPadding(dp(1), dp(1), dp(1), dp(1))
                 isClickable = true
                 isFocusable = true
                 setBackgroundResource(
                     if (index == currentCategoryIndex) R.drawable.ott_bg_rank_item_selected
                     else R.drawable.ott_bg_rank_item_not_selected
                 )
-                val icon = AppCompatResources.getDrawable(context, rankIconRes(title))?.mutate()
-                icon?.setBounds(0, 0, iconSize, iconSize)
-                setCompoundDrawables(null, icon, null, null)
-                compoundDrawablePadding = dp(1)
+                if (showIcon) {
+                    val icon = AppCompatResources.getDrawable(context, rankIconRes(title))?.mutate()
+                    icon?.setBounds(0, 0, iconSize, iconSize)
+                    setCompoundDrawables(null, icon, null, null)
+                    compoundDrawablePadding = dp(1)
+                }
                 setOnClickListener {
                     if (index == currentCategoryIndex) return@setOnClickListener
                     currentCategoryIndex = index
@@ -10583,14 +10773,21 @@ class MainActivity : AppCompatActivity() {
                 if (newlyPending) "正在下载，完成后自动加入已点：${song.title}"
                 else "歌曲正在下载，尚未进入已点：${song.title}",
             )
-            if (!isDownloading(song)) downloadSong(song)
+            if (!isDownloading(song)) {
+                // 点歌即显示取址/下载进度浮层（取址可能要几秒到几十秒，期间不能没有任何反馈）。
+                showDownloadProgressFor(song)
+                downloadSong(song)
+            } else {
+                showDownloadProgressFor(song)
+            }
+            refreshSongAdapter()
             return
         }
         addReadySongToQueue(song)
     }
 
-    private fun isSongReadyForQueue(song: Song): Boolean =
-        hasPlayableLocalFile(song) || SongOkDownloadManager.isDownloaded(song)
+    // 在线播放模式：歌曲不要求本地已下载，点歌即可直接进已点队列并流式播放。
+    private fun isSongReadyForQueue(song: Song): Boolean = true
 
     private fun addReadySongToQueue(song: Song) {
         if (orderQueue!!.contains(song)) return
@@ -10759,11 +10956,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun hasStoragePermission(): Boolean =
-        Build.VERSION.SDK_INT < 23 ||
+        // Android 10+（本包 targetSdk 35）应用使用专属外部目录 AppPaths private 根，
+        // 无需 WRITE_EXTERNAL_STORAGE（该权限在 targetSdk>=30 上恒被拒绝，若继续检查会卡在授权页）。
+        Build.VERSION.SDK_INT >= 29 ||
+            Build.VERSION.SDK_INT < 23 ||
             checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
     private fun requestStorage() {
-        if (Build.VERSION.SDK_INT >= 23
+        if (Build.VERSION.SDK_INT < 29 && Build.VERSION.SDK_INT >= 23
             && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(

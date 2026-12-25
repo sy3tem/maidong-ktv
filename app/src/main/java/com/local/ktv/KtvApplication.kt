@@ -6,6 +6,7 @@ import android.os.Build
 import android.util.Log
 import androidx.appcompat.app.AppCompatDelegate
 import com.liulishuo.okdownload.OkDownload
+import com.liulishuo.okdownload.core.connection.DownloadUrlConnection
 
 class KtvApplication : Application() {
     /**
@@ -29,7 +30,16 @@ class KtvApplication : Application() {
         super.onCreate()
         instanceRef = this
         enableCompatVectorsForLegacy()
-        OkDownload.setSingletonInstance(OkDownload.Builder(this).build())
+        // 显式设置连接/读取超时：默认 0(无限等) 会在 CDN 断流时让任务干挂，
+        // 只能等 60s 看门狗取消；设 45s 读超时后，OkDownload 会报错并由管理器按断点续传。
+        val connectionConfig = DownloadUrlConnection.Configuration()
+            .connectTimeout(15_000)
+            .readTimeout(45_000)
+        OkDownload.setSingletonInstance(
+            OkDownload.Builder(this)
+                .connectionFactory(DownloadUrlConnection.Factory(connectionConfig))
+                .build(),
+        )
         Log.i(TAG, "KTV application initialized without native services")
     }
 

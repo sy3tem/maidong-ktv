@@ -52,6 +52,15 @@ class KtvJsBridge(context: Context) {
         // sn 沿用抓包注册值, 保证 mac 变化后仍能对上原有账号体系。
         private val DEVICE_MAC: String get() = DeviceMac.effective()
         internal const val DEVICE_SN = "2d7bb4a7d7f8"
+        /**
+         * 可用歌曲源（按优先级）。内置 ktv_api.js 与热更新脚本的 HOSTS 可能失效，
+         * 这里在构造 KtvApi 时显式传入，覆盖脚本自带列表：
+         *  - z.w345.my / w.w345.my:66：实测可正常取 token 与 do.php（desktok.top 首次可用，
+         *    同设备很快被标记 DEVICE DISABLED，放第三位兜底）；
+         *  - zk.ktv1.top:6677：当前 TCP 通但 HTTP 不响应，放末位。
+         */
+        private const val SOURCE_HOSTS_JSON =
+            "[\"http://z.w345.my\",\"http://w.w345.my:66\",\"http://desktok.top\",\"http://zk.ktv1.top:6677\"]"
 
         /**
          * 断网重连后重置歌曲源会话。
@@ -266,13 +275,13 @@ class KtvJsBridge(context: Context) {
                     window.KtvApiConfig.VER = '2.0';
                     window.KtvApiConfig.VN = '4.1.3.03281430';
                   }
-                  window.api = new window.KtvApi({mac: ${JSONObject.quote(DEVICE_MAC)}, sn: ${JSONObject.quote(DEVICE_SN)}, maxDeviceRetries: 0, debug: true});
-                  var _regen = window.api.regenerateDevice;
-                  window.api.regenerateDevice = function() {
-                    _regen.call(window.api);
-                    window.api.mac = ${JSONObject.quote(DEVICE_MAC)};
-                    window.api.sn = ${JSONObject.quote(DEVICE_SN)};
-                  };
+                  window.api = new window.KtvApi({
+                    mac: ${JSONObject.quote(DEVICE_MAC)},
+                    sn: ${JSONObject.quote(DEVICE_SN)},
+                    hosts: $SOURCE_HOSTS_JSON,
+                    maxDeviceRetries: 3,
+                    debug: true
+                  });
                 }
                 if (!window._apiInitPromise) {
                   window._apiInitPromise = window.api.init().then(function(ok) {

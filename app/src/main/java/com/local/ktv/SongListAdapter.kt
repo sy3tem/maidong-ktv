@@ -133,7 +133,13 @@ class SongListAdapter(
             setBackgroundResource(R.drawable.ott_bg_item)
             val info = songInfo(song, stacked = true)
             addView(info, LinearLayout.LayoutParams(0, dp(52), 1f))
-            if (!state.local || state.queued) {
+            if (state.downloading) {
+                // 点歌触发的后台下载: 行内直接显示百分比, 取代静态下载图标。
+                addView(
+                    text("${state.progress}%", 12, Color.rgb(39, 204, 164), Gravity.CENTER),
+                    LinearLayout.LayoutParams(dp(48), dp(40)),
+                )
+            } else if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
             addView(icon(R.drawable.ott_ic_more, null), LinearLayout.LayoutParams(dp(40), dp(40)))
@@ -165,7 +171,13 @@ class SongListAdapter(
             }
             addView(badge, LinearLayout.LayoutParams(dp(47), dp(48)))
             addView(songInfo(song, stacked = false), LinearLayout.LayoutParams(0, dp(48), 1f))
-            if (!state.local || state.queued) {
+            if (state.downloading) {
+                // 点歌触发的后台下载: 行内直接显示百分比, 取代静态下载图标。
+                addView(
+                    text("${state.progress}%", 12, Color.rgb(39, 204, 164), Gravity.CENTER),
+                    LinearLayout.LayoutParams(dp(48), dp(40)),
+                )
+            } else if (!state.local || state.queued) {
                 addView(icon(if (state.queued) R.drawable.ic_order_song else R.drawable.ott_ic_download, null), LinearLayout.LayoutParams(dp(40), dp(40)))
             }
             addView(icon(R.drawable.ott_ic_more, null), LinearLayout.LayoutParams(dp(40), dp(40)))

@@ -354,44 +354,6 @@
                             android:textSize="12sp" />
                     </LinearLayout>
 
-                    <!-- 下载进度覆盖 -->
-                    <LinearLayout
-                        android:id="@+id/download_progress_container"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_gravity="center"
-                        android:orientation="vertical"
-                        android:padding="16dp"
-                        android:background="#DD1A1030"
-                        android:visibility="gone">
-
-                        <TextView
-                            android:id="@+id/text_download_status"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_gravity="center"
-                            android:text="下载中..."
-                            android:textColor="#FF27CCA4"
-                            android:textSize="14sp" />
-
-                        <ProgressBar
-                            android:id="@+id/download_progress_bar"
-                            style="@android:style/Widget.ProgressBar.Horizontal"
-                            android:layout_width="match_parent"
-                            android:layout_height="4dp"
-                            android:layout_marginTop="8dp"
-                            android:max="100"
-                            android:progress="0" />
-
-                        <TextView
-                            android:id="@+id/text_download_speed"
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:layout_gravity="center"
-                            android:text=""
-                            android:textColor="#99E0E0E0"
-                            android:textSize="12sp" />
-                    </LinearLayout>
                 </FrameLayout>
 
                 <!-- 键盘区域 -->
@@ -873,4 +835,57 @@
         android:layout_height="match_parent"
         android:background="@android:color/transparent"
         android:visibility="gone" />
+
+    <!-- 下载/取址进度横幅: 固定在顶栏下方，细条不遮挡播放画面，唱歌途中点歌也不影响观看 -->
+    <LinearLayout
+        android:id="@+id/download_progress_container"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top"
+        android:layout_marginTop="64dp"
+        android:orientation="vertical"
+        android:background="#E61A1030"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:gravity="center_vertical"
+            android:paddingStart="24dp"
+            android:paddingEnd="24dp"
+            android:paddingTop="6dp"
+            android:paddingBottom="5dp">
+
+            <TextView
+                android:id="@+id/text_download_status"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:singleLine="true"
+                android:ellipsize="end"
+                android:text="下载中..."
+                android:textColor="#FF27CCA4"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/text_download_speed"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginStart="14dp"
+                android:singleLine="true"
+                android:maxLines="1"
+                android:text=""
+                android:textColor="#B3FFFFFF"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <ProgressBar
+            android:id="@+id/download_progress_bar"
+            style="@android:style/Widget.ProgressBar.Horizontal"
+            android:layout_width="match_parent"
+            android:layout_height="3dp"
+            android:max="100"
+            android:progress="0" />
+    </LinearLayout>
 </FrameLayout>

@@ -40,13 +40,10 @@ object SongUrlResolver {
     private const val TIMEOUT_MS = 8_000
 
     private val DEFAULT_HOSTS = listOf(
-        "http://w.w345.my",
-        "http://desktok.top",
-        "http://mm.kk456.top",
-        "http://w.w345.my:66",
         "http://z.w345.my",
-        "http://b.sktv.top",
-        "http://w345.my",
+        "http://w.w345.my:66",
+        "http://desktok.top",
+        "http://zk.ktv1.top:6677",
     )
 
     /** 运行时源优先级（与 JS 一样：解析失败的源沉到队尾）。 */

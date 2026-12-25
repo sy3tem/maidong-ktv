@@ -30,6 +30,8 @@ object AppPaths {
     /** 命中的候选标识（诊断用）。 */
     @Volatile private var resolvedBy: String = "default(not-initialized)"
 
+    @Volatile private var initialized: Boolean = false
+
     /** 全部候选的探测结果（诊断用）。 */
     @Volatile private var probeResult: String = ""
 
@@ -70,14 +72,27 @@ object AppPaths {
      * 放在 `Application.attachBaseContext` 最前面，保证后续任何 AppPaths 访问都拿到正确值。
      */
     fun init(context: Context) {
-        if (resolvedBy != "default(not-initialized)") return
-        val app = runCatching { context.applicationContext }.getOrDefault(context)
+        if (initialized) return
+        initialized = true
+        // ⚠️ 在 Application.attachBaseContext 阶段调用时，context.getApplicationContext()
+        // 可能返回 null（AOSP 此时 LoadedApk.mApplication 尚未赋值）。
+        // 旧写法 `runCatching{...}.getOrDefault(context)` 在返回值为 null 时不会回退，
+        // 后续 app.applicationInfo 直接 NPE，整个 init 静默失败、baseDir 留在不可写的
+        // 历史路径 /storage/emulated/0/MaidongKTV（分区存储下就是 EPERM）。
+        val app: Context = runCatching { context.applicationContext }.getOrNull() ?: context
 
         val candidates = LinkedHashMap<String, File>()
-        runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let {
-            candidates["env(${it.absolutePath})"] = File(it, "MaidongKTV")
+        // targetSdk 29+（Android 10+）启用分区存储后，/storage/emulated/0/MaidongKTV 这类
+        // 公共根目录对普通应用不可写；只在旧 target 或 Android 9- 上保留公共目录候选，
+        // 避免 canWrite() 误判导致所有读写失败。新系统直接使用应用专属外部目录。
+        val legacyStorageAllowed = android.os.Build.VERSION.SDK_INT < 29 ||
+            app.applicationInfo.targetSdkVersion < 29
+        if (legacyStorageAllowed) {
+            runCatching { Environment.getExternalStorageDirectory() }.getOrNull()?.let {
+                candidates["env(${it.absolutePath})"] = File(it, "MaidongKTV")
+            }
+            candidates["legacy($ROOT_PATH)"] = File(ROOT_PATH)
         }
-        candidates["legacy($ROOT_PATH)"] = File(ROOT_PATH)
         runCatching { app.getExternalFilesDir(null) ?: app.filesDir }.getOrNull()?.let {
             candidates["private(${it.absolutePath})"] = File(it, "MaidongKTV")
         }
@@ -87,14 +102,26 @@ object AppPaths {
 
         val envState = runCatching { Environment.getExternalStorageState() }.getOrNull() ?: "?"
         val report = StringBuilder()
+        var picked: String? = null
         candidates.forEach { (tag, dir) ->
             val ok = runCatching { (dir.isDirectory || dir.mkdirs()) && dir.canWrite() }
                 .getOrDefault(false)
             if (report.isNotEmpty()) report.append("; ")
             report.append(tag).append('=').append(if (ok) "ok" else "fail")
-            if (ok && resolvedBy == "default(not-initialized)") {
+            if (ok && picked == null) {
+                picked = tag
                 baseDir = dir
                 resolvedBy = tag
+            }
+        }
+        // 兜底：所有候选都探测失败时也绝不能留在不可写的 ROOT_PATH，
+        // 否则后续所有读写都报 EPERM。退到应用内部目录（哪怕 mkdirs 失败，
+        // 也由 ensureDirectories 明确报错，而不是写一个必然失败的公共路径）。
+        if (picked == null) {
+            val fallback = runCatching { File(app.filesDir, "MaidongKTV") }.getOrNull()
+            if (fallback != null) {
+                baseDir = fallback
+                resolvedBy = "fallback-internal(${fallback.absolutePath})"
             }
         }
         probeResult = report.toString()
