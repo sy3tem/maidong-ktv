@@ -351,6 +351,9 @@ def main():
     ap.add_argument("--db", action="store_true", help="上传 muse.db.gz 到 /麦动/muse.db.gz")
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--playlist", action="store_true", help="优先同步歌单/榜单中的歌曲")
+    ap.add_argument("--rank", action="store_true", help="同步全部榜单(type=2)歌曲去重后的合集")
+    ap.add_argument("--workers", type=int, default=1, help="并发同步数（--rank 时建议 2~3）")
+    ap.add_argument("--max", type=int, default=0, help="最多处理前 N 首（0 不限）")
     ap.add_argument("--tid", action="append", default=[])
     ap.add_argument("--db-path", default=os.path.join(os.path.dirname(__file__), "..", "muse.db"))
     ap.add_argument("--kt-file", default=os.path.join(os.path.dirname(__file__), "..", "app/src/main/java/com/local/ktv/TsDecryptor.kt"))
@@ -390,7 +393,14 @@ def main():
             if r:
                 rows.append(r)
     else:
-        if args.playlist:
+        if args.rank:
+            cur.execute(
+                "select s.tid, s.filename, s.name from songs s where s.deleted_at is null and s.id in ("
+                "  select ps.song_id from playlist_songs ps join playlists p on p.id = ps.playlist_id"
+                "  where p.type = 2 and p.deleted_at is null and ps.deleted_at is null"
+                ") order by s.hot_score desc",
+            )
+        elif args.playlist:
             cur.execute(
                 "select s.tid, s.filename, s.name from songs s join ("
                 "  select distinct song_id from playlist_songs where deleted_at is null"
@@ -404,20 +414,70 @@ def main():
             )
         rows = cur.fetchall()
 
-    tables = load_ts_keys(args.kt_file)
-    ok = skip = fail = 0
-    for i, (tid, filename, name) in enumerate(rows, 1):
-        if not filename:
+    # 按文件名去重，避免同一首歌在多个榜单重复出现
+    seen = set()
+    uniq = []
+    for tid, filename, name in rows:
+        if not filename or filename in seen:
             continue
-        res = sync_song(ol, tables, args.kt_file, tid, filename, name, args.workdir)
-        if res == "skip":
-            skip += 1
-        elif res.startswith("ok"):
-            ok += 1
-        else:
-            fail += 1
-        print(f"[{i}/{len(rows)}] {tid} {name[:20]} -> {res}", flush=True)
-    print(f"完成：成功 {ok}，已存在跳过 {skip}，失败 {fail}")
+        seen.add(filename)
+        uniq.append((tid, filename, name))
+    rows = uniq
+    if args.max > 0:
+        rows = rows[: args.max]
+
+    tables = load_ts_keys(args.kt_file)
+    total = len(rows)
+    counters = {"ok": 0, "skip": 0, "fail": 0, "done": 0}
+    failed = []
+    lock = __import__("threading").Lock()
+
+    def run_one(idx, tid, filename, name):
+        try:
+            res = sync_song(ol, tables, args.kt_file, tid, filename, name, args.workdir)
+        except Exception as e:  # noqa: BLE001
+            res = "exception: %s" % str(e)[:120]
+        with lock:
+            counters["done"] += 1
+            if res == "skip":
+                counters["skip"] += 1
+            elif res.startswith("ok"):
+                counters["ok"] += 1
+            else:
+                counters["fail"] += 1
+                failed.append((tid, filename, name, res))
+            print(f"[{counters['done']}/{total}] {tid} {name[:20]} -> {res}", flush=True)
+
+    workers = max(1, min(args.workers, 8))
+    if workers == 1:
+        for i, (tid, filename, name) in enumerate(rows, 1):
+            run_one(i, tid, filename, name)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for i, (tid, filename, name) in enumerate(rows, 1):
+                pool.submit(run_one, i, tid, filename, name)
+
+    # 失败项再补一遍（此时 source 已退避，多为偶发超时）
+    if failed and not args.tid:
+        retry_rows = failed[:]
+        failed.clear()
+        print(f"开始重试 {len(retry_rows)} 首失败歌曲", flush=True)
+        for i, (tid, filename, name, _) in enumerate(retry_rows, 1):
+            res = sync_song(ol, tables, args.kt_file, tid, filename, name, args.workdir)
+            print(f"[重试 {i}/{len(retry_rows)}] {tid} {name[:20]} -> {res}", flush=True)
+            if res == "skip":
+                counters["skip"] += 1
+            elif res.startswith("ok"):
+                counters["ok"] += 1
+                counters["fail"] -= 1
+            else:
+                failed.append((tid, filename, name, res))
+        if failed:
+            with open(os.path.join(args.workdir, "failed.txt"), "w", encoding="utf-8") as f:
+                for tid, filename, name, res in failed:
+                    f.write(f"{tid}\t{filename}\t{name}\t{res}\n")
+    print(f"完成：成功 {counters['ok']}，已存在跳过 {counters['skip']}，失败 {len(failed)}")
 
 
 if __name__ == "__main__":
