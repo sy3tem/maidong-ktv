@@ -304,6 +304,9 @@ def song_ol_path(filename: str) -> str:
 
 
 def sync_song(ol: OpenList, tables, kt_file: str, tid: str, filename: str, title: str, workdir: str) -> str:
+    if filename.lower().endswith(".ls"):
+        # .ls 是 ThunderStone 双音轨音乐容器（解密后非 MPEG-TS），当前在线播放不支持
+        return "skip-ls"
     ol_path = song_ol_path(filename)
     if ol.exists(ol_path):
         return "skip"

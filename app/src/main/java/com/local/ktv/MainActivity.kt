@@ -5441,7 +5441,9 @@ class MainActivity : AppCompatActivity() {
                 url = openListUrl
                 source = "OpenList"
             } else {
-                url = runCatching { getSongDownloadUrl(extractTid(song)) }.getOrNull().orEmpty()
+                // 源站直链只接受真实可播文件：wb66.cn 固定返回 3.6 分钟占位视频，必须丢弃。
+                val fallback = runCatching { getSongDownloadUrl(extractTid(song)) }.getOrNull().orEmpty()
+                url = if (fallback.contains("wb66.cn", ignoreCase = true)) "" else fallback
                 source = "源站"
             }
             main.post {
@@ -5473,7 +5475,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun playbackGenerationPathFail(song: Song) {
-        showDownloadFailed(song, "OpenList 未收录且源站取址失败")
+        showDownloadFailed(song, "未同步到 OpenList，且源站无可用直链")
         MiliLog.error("PLAY-ONLINE-FAIL id=${extractTid(song)} title=${song.title}")
         songRetryCount = 0
         main.postDelayed({
@@ -5718,7 +5720,7 @@ class MainActivity : AppCompatActivity() {
             } else {
                 songRetryCount = 0
                 if (song != null) {
-                    showDownloadFailed(song, "在线播放失败，已自动切到下一首")
+                    showDownloadFailed(song, "在线播放失败（该歌需先同步到 OpenList），已切下一首")
                     main.postDelayed({ hideDownloadProgress() }, 2_500L)
                 }
                 main.post(Runnable { this.playNext() })
