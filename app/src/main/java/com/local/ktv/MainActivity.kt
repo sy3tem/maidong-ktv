@@ -352,6 +352,10 @@ class MainActivity : AppCompatActivity() {
     /** 当前浏览类型:"hot"/"language"/"wordcount"/"singer"/"search"  */
     private var browseMode = "hot"
 
+    /** 网盘曲库内存缓存：清单快照 + 对应歌曲（仅 io 线程写，主线程读 visibleSongs 副本）。 */
+    private var netdiskSongs: List<Song> = emptyList()
+    private var netdiskNamesUsed: Set<String> = emptySet()
+
     /** 当前浏览的筛选参数(如语种名、歌手ID、搜索关键词等)  */
     private var browseParam: String? = ""
 
@@ -569,6 +573,11 @@ class MainActivity : AppCompatActivity() {
         // 预热公放候选缓存（独立守护线程 + 内部超时），让之后的「切歌 → 公放」零 I/O。
         // 延后一点避开曲库加载/启动高峰，但不影响正确性：预热完成前切歌会走安全兜底路径。
         main.postDelayed({ primeRandomCandidates() }, 5_000L)
+        // 预热网盘曲库清单（本地缓存 + 后台拉取 /麦动/index.txt），进入“网盘”页即可直接列表。
+        io.execute {
+            NetdiskCatalog.loadCache(this)
+            NetdiskCatalog.refresh(this)
+        }
         main.postDelayed(remoteNetworkMonitor, 5000)
         // 网络状态监测: 断网提示 + 恢复后重建歌曲源会话/重试下载。
         KtvNetworkMonitor.start(applicationContext) { online, initial ->
@@ -5441,16 +5450,33 @@ class MainActivity : AppCompatActivity() {
                 url = openListUrl
                 source = "OpenList"
             } else {
-                // 源站直链只接受真实可播文件：wb66.cn 固定返回 3.6 分钟占位视频，必须丢弃。
+                // 源站直链是加密 TS（THUNDERCRYP/HHCMUSECRYP 分片），直接交给播放器会花屏；
+                // wb66.cn 又固定返回 3.6 分钟占位视频，必须丢弃。未命中网盘时改走
+                // “下载 → 解密 → 本地播放”，保证画面正常（见下方 source 分支）。
                 val fallback = runCatching { getSongDownloadUrl(extractTid(song)) }.getOrNull().orEmpty()
                 url = if (fallback.contains("wb66.cn", ignoreCase = true)) "" else fallback
-                source = "源站"
+                source = "源站下载解密"
             }
             main.post {
                 if (generation != playbackGeneration || currentSong?.equals(song) != true) return@post
                 if (url.isBlank()) {
                     playbackPreparing = false
                     playbackGenerationPathFail(song)
+                    return@post
+                }
+                if (source == "源站下载解密") {
+                    textDownloadStatus?.apply {
+                        setTextColor(downloadUiOkColor)
+                        text = "网盘未收录，下载解密中：" + song.title
+                    }
+                    textDownloadSpeed?.text = "来源：源站 · 解密后本地播放"
+                    downloadProgressBar?.progress = 0
+                    MiliLog.info(
+                        "PLAY-ONLINE-FALLBACK id=${extractTid(song)} title=${song.title} source=源站下载解密",
+                    )
+                    // 复用已校验（非 wb66 占位）的地址，避免下载管理器再次拿到占位视频。
+                    song.downloadUrl = url
+                    downloadSong(song)
                     return@post
                 }
                 textDownloadStatus?.apply {
@@ -8043,6 +8069,70 @@ class MainActivity : AppCompatActivity() {
         loadOrderedList()
     }
 
+    /**
+     * 网盘曲库页：只列出已经同步到 OpenList 的歌曲（清单见 NetdiskCatalog），
+     * 点歌后直接走 OpenList 签名直链在线播放，不占用本地空间。
+     */
+    private fun showNetdiskPage() {
+        searchScope = "netdisk"
+        activeSearchQuery = ""
+        setSearchText("")
+        showSubPageShell("主页 / 网盘")
+        currentTabIndex = 11
+        setupTabs()
+        keyboardArea?.visibility = View.VISIBLE
+        browseMode = "netdisk"
+        browseParam = "全部"
+        browsePage = 0
+        currentCategories.clear()
+        currentCategories.add("全部")
+        currentCategoryIndex = 0
+        searchLanguage = "全部"
+        listTitle?.text = "网盘曲库"
+        updateCategories()
+        loadBrowsePage()
+        io.execute {
+            val languages = if (library.muse.isAvailable()) library.muse.languages() else emptyList()
+            main.post {
+                if (currentTabIndex != 11 || searchScope != "netdisk") return@post
+                currentCategories.clear()
+                currentCategories.add("全部")
+                currentCategories.addAll(languages)
+                currentCategoryIndex = currentCategories.indexOf(searchLanguage).coerceAtLeast(0)
+                updateCategories()
+            }
+        }
+        refreshNetdiskCatalog()
+    }
+
+    /** 后台刷新网盘清单；有变化时清空分页缓存并重载当前页。 */
+    private fun refreshNetdiskCatalog() {
+        io.execute {
+            NetdiskCatalog.loadCache(this)
+            val changed = NetdiskCatalog.refresh(this)
+            main.post {
+                if (currentTabIndex != 11 || searchScope != "netdisk") return@post
+                if (!changed) return@post
+                synchronized(browsePageCache) { browsePageCache.clear() }
+                synchronized(browseCountCache) { browseCountCache.clear() }
+                browsePage = 0
+                listTitle?.text = if (activeSearchQuery.isEmpty()) "网盘曲库" else "网盘搜索: ${activeSearchQuery}"
+                loadBrowsePage()
+            }
+        }
+    }
+
+    /** 按当前清单快照构建网盘歌曲列表（热门优先）。调用方需在 io 线程。 */
+    private fun netdiskSongList(): List<Song> {
+        val snap = NetdiskCatalog.snapshot()
+        if (snap == netdiskNamesUsed) return netdiskSongs
+        val songs = if (snap.isEmpty()) emptyList()
+        else library.muse.songsByFilenames(snap).sortedByDescending { it.hotScore }
+        netdiskSongs = songs
+        netdiskNamesUsed = snap
+        return songs
+    }
+
     /** 首页"本地"卡片 - 显示已下载歌曲  */
     private fun showLocalPage() {
         searchScope = "local"
@@ -8237,8 +8327,9 @@ class MainActivity : AppCompatActivity() {
             tabContainer!!.setVisibility(View.GONE)
             return
         } else {
-            tabs = arrayOf<String>("全网", "本地")
-            targets = intArrayOf(0, 10)
+            // 网盘资源排前面（默认落点），本地入口已移除。
+            tabs = arrayOf<String>("网盘", "全网")
+            targets = intArrayOf(11, 0)
         }
         tabContainer!!.setVisibility(View.VISIBLE)
 
@@ -8265,6 +8356,7 @@ class MainActivity : AppCompatActivity() {
                     7 -> loadFavorites()
                     8 -> showSettingsPage()
                     10 -> showLocalPage()
+                    11 -> showNetdiskPage()
                 }
             }
         }
@@ -10178,6 +10270,13 @@ class MainActivity : AppCompatActivity() {
                         loadLocalCatalogPage()
                         return@OnClickListener
                     }
+
+                    11 -> {
+                        browseMode = "netdisk"
+                        browseParam = "全部"
+                        searchLanguage = category
+                        listTitle?.text = if (activeSearchQuery.isEmpty()) "网盘曲库" else "网盘搜索: ${activeSearchQuery}"
+                    }
                 }
                 browsePage = 0
                 loadBrowsePage()
@@ -10217,6 +10316,13 @@ class MainActivity : AppCompatActivity() {
             }
             "playlist" -> loadCategoryPlaylistPage(query)
             "local" -> loadLocalCatalogPage()
+            "netdisk" -> {
+                searchLanguage = currentCategories.getOrNull(currentCategoryIndex) ?: "全部"
+                browseMode = "netdisk"
+                browseParam = "全部"
+                listTitle?.text = if (query.isEmpty()) "网盘曲库" else "网盘搜索: $query"
+                loadBrowsePage()
+            }
             "singer_songs" -> {
                 browseMode = if (query.isEmpty()) "singer_id" else "singer_id_search"
                 browseParam = searchContextId
@@ -10354,6 +10460,24 @@ class MainActivity : AppCompatActivity() {
                     "search" -> {
                         songs = library.muse.searchSongs(key.param, offset, key.pageSize, key.language)
                         if (total < 0) total = library.muse.searchSongCount(key.param, key.language)
+                    }
+
+                    "netdisk" -> {
+                        val all = netdiskSongList()
+                        val lang = key.language
+                        val q = key.searchQuery.trim().lowercase()
+                        val filtered = all.filter { s ->
+                            val langOk = lang.isEmpty() || lang == "全部" || (s.language ?: "") == lang
+                            if (!langOk) return@filter false
+                            if (q.isEmpty()) return@filter true
+                            val text = ((s.title ?: "") + " " + (s.singer ?: "") + " " +
+                                (s.pinyin ?: "") + " " + (s.pinyinFull ?: "")).lowercase()
+                            text.contains(q)
+                        }
+                        total = filtered.size
+                        val from = offset.coerceAtMost(total)
+                        val to = (offset + key.pageSize).coerceAtMost(total)
+                        songs = filtered.subList(from, to).toMutableList()
                     }
 
                     "favorite" -> {

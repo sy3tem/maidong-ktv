@@ -119,6 +119,13 @@ object SongUrlResolver {
                     MiliLog.warn("NATIVE-SONG do.php 异常 源=$host ${it.javaClass.simpleName}: ${it.message}")
                     null
                 }
+            if (!url.isNullOrEmpty() && url.contains("wb66.cn", ignoreCase = true)) {
+                // wb66.cn 固定返回 3.6 分钟占位视频，换下一个源
+                lastDetail = "placeholder-wb66"
+                MiliLog.warn("NATIVE-SONG 占位源(wb66) 丢弃 编号=$musicno 源=$host")
+                demote(host)
+                continue
+            }
             if (!url.isNullOrEmpty()) {
                 promote(host)
                 lastHost = host

@@ -139,8 +139,6 @@ class OpenList:
         self.baidu_token = None
         self.upload_api = "https://d.pcs.baidu.com"
         self._dirs = set()
-        import threading
-        self._lock = threading.RLock()
 
     def load_baidu_token(self):
         r = self.s.get(BASE_URL + "/api/admin/storage/list", params={"page": 1, "per_page": 10}, timeout=20).json()
@@ -163,29 +161,14 @@ class OpenList:
     def exists(self, path: str) -> bool:
         return self.get_file(path) is not None
 
-    def mkdir(self, path: str) -> bool:
+    def mkdir(self, path: str):
         if path in self._dirs:
-            return True
-        with self._lock:
-            if path in self._dirs:
-                return True
-            for _ in range(3):
-                try:
-                    r = self.s.post(BASE_URL + "/api/fs/mkdir", json={"path": path}, timeout=20)
-                    if r.status_code == 200 and r.json().get("code") == 200:
-                        self._dirs.add(path)
-                        return True
-                except Exception:
-                    pass
-                time.sleep(1)
-            return False
-
-    def refresh_dir(self, path: str):
-        """让 OpenList 重建目录缓存（百度直传的文件它自身不会感知）。"""
+            return
         try:
-            self.s.post(BASE_URL + "/api/fs/list", json={"path": path, "page": 1, "per_page": 300, "refresh": True}, timeout=30)
+            self.s.post(BASE_URL + "/api/fs/mkdir", json={"path": path}, timeout=20)
         except Exception:
             pass
+        self._dirs.add(path)
 
     def remove(self, path: str):
         try:
@@ -256,13 +239,12 @@ class OpenList:
         parent = ol_path.rsplit("/", 1)[0]
         self.mkdir(parent)
         size = os.path.getsize(local_file)
-        if size <= 45 * 1024 * 1024:
+        if size <= 80 * 1024 * 1024:
             with open(local_file, "rb") as f:
                 if self.put_small(ol_path, f.read()):
                     return
         baidu_path = BAIDU_ROOT + ol_path[len("/麦动"):]
         self.baidu_upload(local_file, baidu_path)
-        self.refresh_dir(parent)
 
 
 # --------------------------------------------------------------------------- 源站取址 / 下载
@@ -350,15 +332,9 @@ def sync_song(ol: OpenList, tables, kt_file: str, tid: str, filename: str, title
         if ext in ("ts", "ls", "kls") and not validate_ts(out_path):
             return "invalid-ts"
         ol.upload(out_path, ol_path)
-        # 网盘/挂载索引存在最终一致性，重试数次再判定失败
-        parent = ol_path.rsplit("/", 1)[0]
-        for wait in (0, 2, 4, 6):
-            if wait:
-                time.sleep(wait)
-                ol.refresh_dir(parent)
-            if ol.exists(ol_path):
-                return "ok %dMB via %s" % (os.path.getsize(out_path) // 1048576, cdn_host)
-        return "upload-unverified"
+        if not ol.exists(ol_path):
+            return "upload-unverified"
+        return "ok %dMB via %s" % (os.path.getsize(out_path) // 1048576, cdn_host)
     except Exception as e:
         return "error: %s" % str(e)[:120]
     finally:
@@ -375,12 +351,6 @@ def main():
     ap.add_argument("--db", action="store_true", help="上传 muse.db.gz 到 /麦动/muse.db.gz")
     ap.add_argument("--limit", type=int, default=10)
     ap.add_argument("--playlist", action="store_true", help="优先同步歌单/榜单中的歌曲")
-    ap.add_argument("--rank", action="store_true", help="同步全部榜单(type=2)歌曲去重后的合集")
-    ap.add_argument("--four", action="store_true", help="同步四大天王(张学友/刘德华/郭富城/黎明)歌曲")
-    ap.add_argument("--douyin", action="store_true", help="同步抖音相关歌单歌曲")
-    ap.add_argument("--red", action="store_true", help="同步红歌(革命/歌颂祖国/军旅)歌曲")
-    ap.add_argument("--workers", type=int, default=1, help="并发同步数（--rank 时建议 2~3）")
-    ap.add_argument("--max", type=int, default=0, help="最多处理前 N 首（0 不限）")
     ap.add_argument("--tid", action="append", default=[])
     ap.add_argument("--db-path", default=os.path.join(os.path.dirname(__file__), "..", "muse.db"))
     ap.add_argument("--kt-file", default=os.path.join(os.path.dirname(__file__), "..", "app/src/main/java/com/local/ktv/TsDecryptor.kt"))
@@ -420,43 +390,7 @@ def main():
             if r:
                 rows.append(r)
     else:
-        if args.four or args.douyin or args.red:
-            parts = []
-            if args.four:
-                parts.append(
-                    "select s.id, s.tid, s.filename, s.name, s.hot_score, 0 as pri from songs s"
-                    " join song_singer_relations r on r.song_id = s.id and r.deleted_at is null"
-                    " where s.deleted_at is null and r.singer_id in ("
-                    "  select id from singers where deleted_at is null and name in"
-                    "  ('张学友','刘德华','郭富城','黎明'))"
-                )
-            if args.douyin:
-                parts.append(
-                    "select s.id, s.tid, s.filename, s.name, s.hot_score, 1 as pri from songs s"
-                    " where s.deleted_at is null and s.id in ("
-                    "  select ps.song_id from playlist_songs ps join playlists p on p.id = ps.playlist_id"
-                    "  where p.deleted_at is null and ps.deleted_at is null and p.name like '%抖音%')"
-                )
-            if args.red:
-                parts.append(
-                    "select s.id, s.tid, s.filename, s.name, s.hot_score, 2 as pri from songs s"
-                    " where s.deleted_at is null and (s.tags_str like '%革命歌曲%'"
-                    "  or s.tags_str like '%歌颂祖国%' or s.tags_str like '%军旅歌曲%'"
-                    "  or s.tags_str like '%红歌%' or s.name like '%红歌%')"
-                )
-            cur.execute(
-                "select tid, filename, name from ("
-                + " union ".join(parts)
-                + ") t group by filename order by min(pri), max(hot_score) desc"
-            )
-        elif args.rank:
-            cur.execute(
-                "select s.tid, s.filename, s.name from songs s where s.deleted_at is null and s.id in ("
-                "  select ps.song_id from playlist_songs ps join playlists p on p.id = ps.playlist_id"
-                "  where p.type = 2 and p.deleted_at is null and ps.deleted_at is null"
-                ") order by s.hot_score desc",
-            )
-        elif args.playlist:
+        if args.playlist:
             cur.execute(
                 "select s.tid, s.filename, s.name from songs s join ("
                 "  select distinct song_id from playlist_songs where deleted_at is null"
@@ -470,70 +404,20 @@ def main():
             )
         rows = cur.fetchall()
 
-    # 按文件名去重，避免同一首歌在多个榜单重复出现
-    seen = set()
-    uniq = []
-    for tid, filename, name in rows:
-        if not filename or filename in seen:
-            continue
-        seen.add(filename)
-        uniq.append((tid, filename, name))
-    rows = uniq
-    if args.max > 0:
-        rows = rows[: args.max]
-
     tables = load_ts_keys(args.kt_file)
-    total = len(rows)
-    counters = {"ok": 0, "skip": 0, "fail": 0, "done": 0}
-    failed = []
-    lock = __import__("threading").Lock()
-
-    def run_one(idx, tid, filename, name):
-        try:
-            res = sync_song(ol, tables, args.kt_file, tid, filename, name, args.workdir)
-        except Exception as e:  # noqa: BLE001
-            res = "exception: %s" % str(e)[:120]
-        with lock:
-            counters["done"] += 1
-            if res == "skip":
-                counters["skip"] += 1
-            elif res.startswith("ok"):
-                counters["ok"] += 1
-            else:
-                counters["fail"] += 1
-                failed.append((tid, filename, name, res))
-            print(f"[{counters['done']}/{total}] {tid} {name[:20]} -> {res}", flush=True)
-
-    workers = max(1, min(args.workers, 8))
-    if workers == 1:
-        for i, (tid, filename, name) in enumerate(rows, 1):
-            run_one(i, tid, filename, name)
-    else:
-        from concurrent.futures import ThreadPoolExecutor
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            for i, (tid, filename, name) in enumerate(rows, 1):
-                pool.submit(run_one, i, tid, filename, name)
-
-    # 失败项再补一遍（此时 source 已退避，多为偶发超时）
-    if failed and not args.tid:
-        retry_rows = failed[:]
-        failed.clear()
-        print(f"开始重试 {len(retry_rows)} 首失败歌曲", flush=True)
-        for i, (tid, filename, name, _) in enumerate(retry_rows, 1):
-            res = sync_song(ol, tables, args.kt_file, tid, filename, name, args.workdir)
-            print(f"[重试 {i}/{len(retry_rows)}] {tid} {name[:20]} -> {res}", flush=True)
-            if res == "skip":
-                counters["skip"] += 1
-            elif res.startswith("ok"):
-                counters["ok"] += 1
-                counters["fail"] -= 1
-            else:
-                failed.append((tid, filename, name, res))
-        if failed:
-            with open(os.path.join(args.workdir, "failed.txt"), "w", encoding="utf-8") as f:
-                for tid, filename, name, res in failed:
-                    f.write(f"{tid}\t{filename}\t{name}\t{res}\n")
-    print(f"完成：成功 {counters['ok']}，已存在跳过 {counters['skip']}，失败 {len(failed)}")
+    ok = skip = fail = 0
+    for i, (tid, filename, name) in enumerate(rows, 1):
+        if not filename:
+            continue
+        res = sync_song(ol, tables, args.kt_file, tid, filename, name, args.workdir)
+        if res == "skip":
+            skip += 1
+        elif res.startswith("ok"):
+            ok += 1
+        else:
+            fail += 1
+        print(f"[{i}/{len(rows)}] {tid} {name[:20]} -> {res}", flush=True)
+    print(f"完成：成功 {ok}，已存在跳过 {skip}，失败 {fail}")
 
 
 if __name__ == "__main__":
