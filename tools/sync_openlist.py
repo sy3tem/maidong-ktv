@@ -475,6 +475,7 @@ def main():
     ap.add_argument("--douyin", action="store_true", help="同步抖音相关歌单歌曲")
     ap.add_argument("--red", action="store_true", help="同步红歌(革命/歌颂祖国/军旅)歌曲")
     ap.add_argument("--stock", action="store_true", help="全库存量队列：知名歌手(top200) → 经典老歌/榜单/抖音/红歌 → 高热度 → 其他知名歌手 → 其余")
+    ap.add_argument("--tier-max", type=int, default=4, help="--stock 只处理 tier<=N（0 知名歌手top200 / 1 经典老歌榜单抖音红歌 / 2 高热度 / 3 其他知名歌手 / 4 其余）")
     ap.add_argument("--workers", type=int, default=1, help="并发同步数（--rank 时建议 2~3）")
     ap.add_argument("--max", type=int, default=0, help="最多处理前 N 首（0 不限）")
     ap.add_argument("--tid", action="append", default=[])
@@ -554,7 +555,8 @@ def main():
                 create index temp.ix_t3 on t_tier3(song_id);
             """)
             cur.execute(
-                "select s.tid, s.filename, s.name,"
+                "select tid, filename, name, tier from ("
+                " select s.tid, s.filename, s.name, s.hot_score,"
                 " case when a.song_id is not null then 0"
                 "      when b.song_id is not null then 1"
                 "      when s.hot_score >= 10000 then 2"
@@ -565,22 +567,26 @@ def main():
                 " left join t_tier3 c on c.song_id = s.id"
                 " where s.deleted_at is null and s.filename is not null and s.filename != ''"
                 " and lower(substr(s.filename, -3)) != '.ls'"
-                " order by tier, s.hot_score desc"
+                ") t where tier <= ?"
+                " order by tier, hot_score desc",
+                (args.tier_max,),
             )
             raw = cur.fetchall()
             rows = []
             stats = {}
             seen_s = set()
             for tid, filename, name, tier in raw:
+                if tier > args.tier_max:
+                    continue
                 if filename in seen_s:
                     continue
                 seen_s.add(filename)
                 stats[tier] = stats.get(tier, 0) + 1
                 rows.append((tid, filename, name))
             print(
-                "存量队列 %d 首（文件名去重）：知名歌手top200=%d，经典老歌/榜单/抖音/红歌=%d，"
+                "存量队列 %d 首（文件名去重，tier<=%d）：知名歌手top200=%d，经典老歌/榜单/抖音/红歌=%d，"
                 "高热度=%d，其他知名歌手=%d，其余=%d"
-                % (len(rows), stats.get(0, 0), stats.get(1, 0), stats.get(2, 0), stats.get(3, 0), stats.get(4, 0)),
+                % (len(rows), args.tier_max, stats.get(0, 0), stats.get(1, 0), stats.get(2, 0), stats.get(3, 0), stats.get(4, 0)),
                 flush=True,
             )
         elif args.four or args.douyin or args.red:
@@ -643,6 +649,18 @@ def main():
         seen.add(filename)
         uniq.append((tid, filename, name))
     rows = uniq
+    bad_path = os.path.join(args.workdir, "skip_bad.txt")
+    bad_files = set()
+    if os.path.exists(bad_path):
+        try:
+            with open(bad_path, encoding="utf-8") as f:
+                bad_files = {ln.strip() for ln in f if ln.strip()}
+        except OSError:
+            bad_files = set()
+    if bad_files:
+        before = len(rows)
+        rows = [r for r in rows if r[1] not in bad_files]
+        print("源文件无效跳过 %d 首，剩余待同步 %d 首" % (before - len(rows), len(rows)), flush=True)
     if args.stock and ol.known_files is not None:
         before = len(rows)
         rows = [r for r in rows if r[1] not in ol.known_files]
@@ -677,6 +695,12 @@ def main():
             elif res.startswith("ok"):
                 counters["ok"] += 1
                 note_uploaded_locked(filename)
+            elif res == "invalid-ts":
+                # 解密后仍不是有效 MPEG-TS：源文件本身不可用，记录后永久跳过，避免每轮重复下载
+                counters["skip"] += 1
+                bad_files.add(filename)
+                with open(bad_path, "a", encoding="utf-8") as bf:
+                    bf.write(filename + "\n")
             else:
                 counters["fail"] += 1
                 failed.append((tid, filename, name, res))
