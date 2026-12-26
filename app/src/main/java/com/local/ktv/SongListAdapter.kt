@@ -60,7 +60,8 @@ class SongListAdapter(
      */
     fun fitRowHeight(availableHeightPx: Int) {
         if (rowsPerPage <= 0 || availableHeightPx <= 0) return
-        val minPx = dp(52)
+        // 卡片上下各有 4dp 留白，行高下限同步抬高，保证内容不被裁切。
+        val minPx = dp(64)
         val maxPx = dp(160)
         val fitted = (availableHeightPx / rowsPerPage).coerceIn(minPx, maxPx)
         if (fitted != rowHeightPx) {
@@ -87,13 +88,17 @@ class SongListAdapter(
 
     override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
         val view = if (columns == 1) {
-            createSingleRow(songs[position], position).apply {
+            val card = createSingleRow(songs[position], position).apply {
                 if (position == count - 1) nextFocusDownId = previousPageFocusId
             }
+            // 单列行：四周留出间距，避免相邻歌曲卡片贴在一起。
+            wrapWithGap(card, dp(2), dp(4))
         } else {
             LinearLayout(context).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
+                // 行上下各留 4dp，行内两列各留 4dp，合计卡片间距 8dp。
+                setPadding(0, dp(4), 0, dp(4))
                 repeat(2) { column ->
                     val index = position * 2 + column
                     val cell = songs.getOrNull(index)?.let {
@@ -101,7 +106,9 @@ class SongListAdapter(
                     } ?: View(context)
                     addView(
                         cell,
-                        LinearLayout.LayoutParams(0, -1, 1f),
+                        LinearLayout.LayoutParams(0, -1, 1f).apply {
+                            if (column == 0) marginEnd = dp(4) else marginStart = dp(4)
+                        },
                     )
                 }
             }
@@ -317,6 +324,19 @@ class SongListAdapter(
             false
         }
     }
+
+    /** 用透明外框包住卡片并留出四周空白，形成卡片间距（焦点与点击仍在卡片自身上）。 */
+    private fun wrapWithGap(card: View, horizontal: Int, vertical: Int): View =
+        android.widget.FrameLayout(context).apply {
+            setPadding(horizontal, vertical, horizontal, vertical)
+            addView(
+                card,
+                android.widget.FrameLayout.LayoutParams(
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                    android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+                ),
+            )
+        }
 
     private fun dp(value: Int): Int = (value * density + 0.5f).toInt()
 
