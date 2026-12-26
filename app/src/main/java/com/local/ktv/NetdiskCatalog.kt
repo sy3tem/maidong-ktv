@@ -37,22 +37,41 @@ object NetdiskCatalog {
 
     fun snapshot(): Set<String> = synchronized(names) { HashSet(names) }
 
+    /**
+     * 解析 index.txt 内容：忽略空行、`#` 注释，以及非歌曲文件（如手工放进去的 `zz_test.txt`）。
+     * 只保留 `.ts` / `.ls` 结尾的文件名，避免垃圾行进入本地缓存和 SQL IN 查询参数。
+     */
+    @JvmStatic
+    fun parseIndexLines(text: String): HashSet<String> =
+        text.lineSequence()
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("#") && isSongFile(it) }
+            .toHashSet()
+
+    private fun isSongFile(name: String): Boolean {
+        val lower = name.lowercase()
+        return lower.endsWith(".ts") || lower.endsWith(".ls")
+    }
+
     /** 读取本地缓存（只读磁盘，快，可以在主线程调用）。 */
     fun loadCache(context: Context) {
         if (cacheLoaded) return
-        cacheLoaded = true
         runCatching {
             val f = File(context.filesDir, CACHE_FILE)
             if (f.isFile) {
-                val set = f.readLines(Charsets.UTF_8)
-                    .map { it.trim() }
-                    .filter { it.isNotEmpty() }
-                synchronized(names) {
-                    names.clear()
-                    names.addAll(set)
+                val set = parseIndexLines(f.readText(Charsets.UTF_8))
+                if (set.isNotEmpty()) {
+                    synchronized(names) {
+                        names.clear()
+                        names.addAll(set)
+                    }
                 }
                 Log.i(TAG, "cache loaded: ${names.size}")
             }
+            cacheLoaded = true
+        }.onFailure {
+            // 读取失败(文件损坏等)不标记已加载, 下次进入网盘页可重试。
+            Log.i(TAG, "load cache failed: ${it.message}")
         }
     }
 
@@ -70,10 +89,7 @@ object NetdiskCatalog {
             }
             if (conn.responseCode != HttpURLConnection.HTTP_OK) return false
             val text = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val set = text.lineSequence()
-                .map { it.trim() }
-                .filter { it.isNotEmpty() && !it.startsWith("#") }
-                .toHashSet()
+            val set = parseIndexLines(text)
             if (set.isEmpty()) return false
             val changed = synchronized(names) {
                 val different = names != set

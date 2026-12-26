@@ -174,8 +174,19 @@ class LocalRemoteServer(private val context: Context) {
     }
 
     private fun logoAsset(): ApiResponse = try {
-        val bytes = context.resources.openRawResource(R.drawable.ktv_logo).use { it.readBytes() }
-        ApiResponse(200, contentType = "image/png", bytes = bytes)
+        // ktv_logo 是 drawable-nodpi 下的 PNG：用 BitmapDrawable 取出 Bitmap 再编码，
+        // 避免 openRawResource() 被当作非 raw 资源（资源类型不匹配，且在部分 ROM 上返回的不是原始 PNG）。
+        val bitmap = (context.resources.getDrawable(R.drawable.ktv_logo) as? android.graphics.drawable.BitmapDrawable)?.bitmap
+        if (bitmap == null) {
+            ApiResponse(404, error("ASSET_NOT_FOUND", "Logo 资源缺失"))
+        } else {
+            val out = java.io.ByteArrayOutputStream()
+            if (bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out)) {
+                ApiResponse(200, contentType = "image/png", bytes = out.toByteArray())
+            } else {
+                ApiResponse(404, error("ASSET_NOT_FOUND", "Logo 资源缺失"))
+            }
+        }
     } catch (_: Exception) {
         ApiResponse(404, error("ASSET_NOT_FOUND", "Logo 资源缺失"))
     }

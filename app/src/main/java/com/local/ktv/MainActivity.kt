@@ -9386,10 +9386,18 @@ class MainActivity : AppCompatActivity() {
         // 从数据库查询收藏歌曲
         io.execute(Runnable {
             val result: MutableList<Song> = ArrayList<Song>()
+            // allSongs() 每次都会拼接列表，先取一次快照，避免收藏多时 O(n*m) 重复构造。
+            var allSongsCache: List<Song>? = null
+            val missing: MutableList<String> = ArrayList()
             for (songId in store.favoriteIds) {
+                val all = allSongsCache ?: library.allSongs().also { allSongsCache = it }
                 val song = library.muse.songById(songId)
-                    ?: library.allSongs().firstOrNull { stableId(it) == songId }
-                if (song != null) result.add(song)
+                    ?: library.muse.songsByFilenames(listOf(songId)).firstOrNull()
+                    ?: all.firstOrNull { stableId(it) == songId }
+                if (song != null) result.add(song) else missing.add(songId)
+            }
+            if (missing.isNotEmpty()) {
+                Log.w(TAG, "loadFavorites: ${missing.size} favorite id(s) not found: ${missing.take(3)}")
             }
             main.post(Runnable {
                 visibleSongs.clear()
@@ -9797,7 +9805,7 @@ class MainActivity : AppCompatActivity() {
                         // Android 4.4 没有带 defStyleRes 的 4 参构造器(API 21 引入),
                         // 手动套用 LoadingProgressBar 里同样的 indeterminate drawable。
                         ProgressBar(this@MainActivity).apply {
-                            indeterminateDrawable = ContextCompat.getDrawable(this@MainActivity, R.anim.loading_anim)
+                            indeterminateDrawable = ContextCompat.getDrawable(this@MainActivity, R.drawable.loading_anim)
                         }
                     },
                     LinearLayout.LayoutParams(dp(54), dp(54)).apply { topMargin = dp(22) },

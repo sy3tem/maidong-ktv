@@ -94,6 +94,9 @@ class MicActivator {
         thread = null
     }
 
+    // RECORD_AUDIO 由调用方(MainActivity)在启用麦克风前申请并校验；此处捕获所有异常，
+    // 未授权时 AudioRecord 抛 SecurityException 只会在日志中等 5 秒重试，不会影响 App。
+    @android.annotation.SuppressLint("MissingPermission")
     private fun readLoop() {
         var consecutiveFails = 0
         while (running && !paused) {
