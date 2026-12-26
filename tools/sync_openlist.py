@@ -155,8 +155,46 @@ class OpenList:
         self.baidu_token = None
         self.upload_api = "https://d.pcs.baidu.com"
         self._dirs = set()
+        self.known_files = None  # 全量同步时预加载的已存在文件名集合（避免逐首 get）
         import threading
         self._lock = threading.RLock()
+
+    def preload_known(self):
+        """扫描 /麦动/songs 全部桶目录，返回已存在的文件名集合。"""
+        known = set()
+        r = self.s.post(BASE_URL + "/api/fs/list", json={"path": SONGS_ROOT, "page": 1, "per_page": 200}, timeout=30).json()
+        dirs = [c["name"] for c in (r.get("data") or {}).get("content") or [] if c.get("is_dir")]
+        for d in dirs:
+            page = 1
+            while True:
+                rr = self.s.post(
+                    BASE_URL + "/api/fs/list",
+                    json={"path": f"{SONGS_ROOT}/{d}", "page": page, "per_page": 500},
+                    timeout=30,
+                ).json()
+                data = rr.get("data") or {}
+                content = data.get("content") or []
+                if not content:
+                    break
+                for c in content:
+                    if not c.get("is_dir"):
+                        known.add(c["name"])
+                if len(content) < 500:
+                    break
+                page += 1
+        self.known_files = known
+        return known
+
+    def baidu_free_bytes(self) -> int:
+        if self.baidu_token is None:
+            self.load_baidu_token()
+        try:
+            q = requests.get("https://pan.baidu.com/api/quota", params={"access_token": self.baidu_token}, timeout=20).json()
+            if q.get("errno") == 0:
+                return int(q.get("total", 0)) - int(q.get("used", 0))
+        except Exception:
+            pass
+        return -1
 
     def load_baidu_token(self):
         r = self.s.get(BASE_URL + "/api/admin/storage/list", params={"page": 1, "per_page": 10}, timeout=20).json()
@@ -177,6 +215,8 @@ class OpenList:
         return d
 
     def exists(self, path: str) -> bool:
+        if self.known_files is not None:
+            return path.rsplit("/", 1)[-1] in self.known_files
         return self.get_file(path) is not None
 
     def mkdir(self, path: str) -> bool:
@@ -408,7 +448,10 @@ def sync_song(ol: OpenList, tables, kt_file: str, tid: str, filename: str, title
             if wait:
                 time.sleep(wait)
                 ol.refresh_dir(parent)
-            if ol.exists(ol_path):
+            # 校验必须绕过 known_files 快照，直查网盘
+            if ol.get_file(ol_path) is not None:
+                if ol.known_files is not None:
+                    ol.known_files.add(filename)
                 return "ok %dMB via %s" % (os.path.getsize(out_path) // 1048576, cdn_host)
         return "upload-unverified"
     except Exception as e:
@@ -431,6 +474,7 @@ def main():
     ap.add_argument("--four", action="store_true", help="同步四大天王(张学友/刘德华/郭富城/黎明)歌曲")
     ap.add_argument("--douyin", action="store_true", help="同步抖音相关歌单歌曲")
     ap.add_argument("--red", action="store_true", help="同步红歌(革命/歌颂祖国/军旅)歌曲")
+    ap.add_argument("--stock", action="store_true", help="全库存量队列：知名歌手(top200) → 经典老歌/榜单/抖音/红歌 → 高热度 → 其他知名歌手 → 其余")
     ap.add_argument("--workers", type=int, default=1, help="并发同步数（--rank 时建议 2~3）")
     ap.add_argument("--max", type=int, default=0, help="最多处理前 N 首（0 不限）")
     ap.add_argument("--tid", action="append", default=[])
@@ -472,7 +516,74 @@ def main():
             if r:
                 rows.append(r)
     else:
-        if args.four or args.douyin or args.red:
+        if args.stock:
+            if ol.known_files is None:
+                ol.preload_known()
+            free = ol.baidu_free_bytes()
+            if free > 0:
+                print("网盘剩余空间 %.1f TB；已存在 %d 首" % (free / 2**40, len(ol.known_files)), flush=True)
+            cur.executescript("""
+                drop table if exists temp.t_famous_s;
+                drop table if exists temp.t_tier1;
+                drop table if exists temp.t_tier2;
+                drop table if exists temp.t_tier3;
+                create temp table t_famous_s as
+                    select id from singers where deleted_at is null order by hot_score desc limit 200;
+                create temp table t_tier1 as
+                    select distinct r.song_id from song_singer_relations r
+                    join t_famous_s f on f.id = r.singer_id where r.deleted_at is null;
+                create temp table t_tier2 as
+                    select distinct ps.song_id from playlist_songs ps
+                    join playlists p on p.id = ps.playlist_id
+                    where ps.deleted_at is null and p.deleted_at is null
+                      and (p.type = 2 or p.name like '%抖音%' or p.name like '%老歌%'
+                           or p.name like '%经典%' or p.name like '%怀旧%' or p.name like '%金曲%')
+                    union
+                    select distinct ps.song_id from playlist_songs ps
+                    join songs s on s.id = ps.song_id
+                    where ps.deleted_at is null and s.deleted_at is null
+                      and (s.tags_str like '%革命歌曲%' or s.tags_str like '%歌颂祖国%'
+                           or s.tags_str like '%军旅歌曲%' or s.tags_str like '%红歌%'
+                           or s.name like '%红歌%');
+                create temp table t_tier3 as
+                    select distinct r.song_id from song_singer_relations r
+                    join singers g on g.id = r.singer_id
+                    where r.deleted_at is null and g.deleted_at is null and g.hot_score >= 1000000;
+                create index temp.ix_t1 on t_tier1(song_id);
+                create index temp.ix_t2 on t_tier2(song_id);
+                create index temp.ix_t3 on t_tier3(song_id);
+            """)
+            cur.execute(
+                "select s.tid, s.filename, s.name,"
+                " case when a.song_id is not null then 0"
+                "      when b.song_id is not null then 1"
+                "      when s.hot_score >= 10000 then 2"
+                "      when c.song_id is not null then 3 else 4 end as tier"
+                " from songs s"
+                " left join t_tier1 a on a.song_id = s.id"
+                " left join t_tier2 b on b.song_id = s.id"
+                " left join t_tier3 c on c.song_id = s.id"
+                " where s.deleted_at is null and s.filename is not null and s.filename != ''"
+                " and lower(substr(s.filename, -3)) != '.ls'"
+                " order by tier, s.hot_score desc"
+            )
+            raw = cur.fetchall()
+            rows = []
+            stats = {}
+            seen_s = set()
+            for tid, filename, name, tier in raw:
+                if filename in seen_s:
+                    continue
+                seen_s.add(filename)
+                stats[tier] = stats.get(tier, 0) + 1
+                rows.append((tid, filename, name))
+            print(
+                "存量队列 %d 首（文件名去重）：知名歌手top200=%d，经典老歌/榜单/抖音/红歌=%d，"
+                "高热度=%d，其他知名歌手=%d，其余=%d"
+                % (len(rows), stats.get(0, 0), stats.get(1, 0), stats.get(2, 0), stats.get(3, 0), stats.get(4, 0)),
+                flush=True,
+            )
+        elif args.four or args.douyin or args.red:
             parts = []
             if args.four:
                 parts.append(
@@ -520,7 +631,8 @@ def main():
                 "select tid, filename, name from songs where deleted_at is null order by hot_score desc limit ?",
                 (args.limit,),
             )
-        rows = cur.fetchall()
+        if not args.stock:
+            rows = cur.fetchall()
 
     # 按文件名去重，避免同一首歌在多个榜单重复出现
     seen = set()
@@ -531,6 +643,10 @@ def main():
         seen.add(filename)
         uniq.append((tid, filename, name))
     rows = uniq
+    if args.stock and ol.known_files is not None:
+        before = len(rows)
+        rows = [r for r in rows if r[1] not in ol.known_files]
+        print("已存在跳过 %d 首，剩余待同步 %d 首" % (before - len(rows), len(rows)), flush=True)
     if args.max > 0:
         rows = rows[: args.max]
 
