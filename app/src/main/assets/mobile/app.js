@@ -3,7 +3,7 @@ const $$ = (selector) => document.querySelectorAll(selector);
 const uiState = {
   page: 1, query: "", searchMode: "song", busy: false,
   hotPage: 1, hotPageSize: 10, hotBusy: false,
-  visible: true, connected: false, eqEnabled: false, micMonitor: false,
+  visible: true, connected: false, eqEnabled: false,
   equalizer: null, searchAbort: null, searchKey: ""
 };
 
@@ -74,23 +74,11 @@ async function refresh() {
     $("#playButton").dataset.action = data.playing ? "pause" : "resume";
     $("#playButton .control-icon").textContent = data.playing ? "Ⅱ" : "▶";
     $("#musicVolume").value = data.musicVolume ?? 85;
+    $("#micVolume").value = data.micVolume ?? 70;
     $("#musicValue").textContent = data.musicVolume ?? 85;
-    // 麦克风软件回馈开启时(手机/平板等无硬件混音设备)滑杆可调; 关闭时由功放/混音器硬件调节。
-    const micMonitor = !!data.micMonitor;
-    uiState.micMonitor = micMonitor;
-    const micSlider = $("#micVolume");
-    const micRow = micSlider ? micSlider.closest(".audio-row") : null;
-    if (micSlider) {
-      micSlider.value = data.micVolume ?? 70;
-      micSlider.disabled = !micMonitor;
-    }
-    if (micRow) micRow.classList.toggle("mic-hw", !micMonitor);
-    const micHint = micRow ? micRow.querySelector("small") : null;
-    if (micHint) {
-      micHint.textContent = micMonitor
-        ? "软件回馈增益 " + (data.micVolume ?? 70) + "%（耳返/外放监听）"
-        : "由功放/混音器硬件调节";
-    }
+    // 麦克风音量由功放/混音器硬件调节(滑杆已禁用), 仅保留显示值。
+    const micHw = $("#micValue");
+    if (micHw) micHw.textContent = data.micVolume ?? 70;
     $("#original").classList.toggle("active", data.vocalMode === "original");
     $("#accompany").classList.toggle("active", data.vocalMode !== "original");
     $("#nextSong").textContent = data.next?.title || "队列为空";
@@ -344,17 +332,6 @@ $("#hotNext").addEventListener("click", () => loadHot(uiState.hotPage + 1));
 attachThumbOnlyDrag($("#musicVolume"));
 $("#musicVolume").addEventListener("input", (event) => { $("#musicValue").textContent = event.target.value; });
 $("#musicVolume").addEventListener("change", (event) => updateAudio({ musicVolume: Number(event.target.value) }));
-// 麦克风软件回馈增益(仅 micMonitor 开启且滑杆未禁用时可调)。
-attachThumbOnlyDrag($("#micVolume"));
-$("#micVolume").addEventListener("input", (event) => {
-  const row = event.target.closest(".audio-row");
-  const hint = row ? row.querySelector("small") : null;
-  if (hint && uiState.micMonitor) hint.textContent = "软件回馈增益 " + event.target.value + "%（耳返/外放监听）";
-});
-$("#micVolume").addEventListener("change", (event) => {
-  if (!uiState.micMonitor) return;
-  updateAudio({ micVolume: Number(event.target.value) });
-});
 // 均衡器入口(与设备端弹窗等价): 开关 / 恢复标准
 $("#eqToggle")?.addEventListener("click", () => updateEqualizer({ enabled: !uiState.eqEnabled }));
 $("#eqReset")?.addEventListener("click", () => updateEqualizer({ preset: "标准" }));

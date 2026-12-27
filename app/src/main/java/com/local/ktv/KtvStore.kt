@@ -18,10 +18,13 @@ class KtvStore {
     @JvmField var musicVolume = DEFAULT_MUSIC_VOLUME
     @JvmField var micVolume = 70
 
-    /** 软件麦克风回馈（耳返/外放监听）：手机/平板默认开，电视/盒子默认关（依赖硬件混音）。 */
+    /** 软件麦克风回馈（耳返/外放监听）：默认关闭（电视/盒子走硬件混音，手机/平板软件回馈延迟高不启用）。 */
     @JvmField var micMonitor = false
 
-    /** state.json 里是否已写入过 micMonitor（区分“未配置”与“用户手动关闭”）。 */
+    /** 是否由用户在「声音设置」里手动开启/关闭过软件回馈；未手动改过的一律按默认关闭处理。 */
+    @JvmField var micMonitorByUser = false
+
+    /** state.json 里是否已写入过 micMonitor（区分“未配置”与“已配置”）。 */
     @JvmField var micMonitorConfigured = false
     @JvmField var tone = 0
     @JvmField var atmosphere = "标准"
@@ -79,7 +82,9 @@ class KtvStore {
             musicVolume = root.optInt("musicVolume", DEFAULT_MUSIC_VOLUME)
             micVolume = root.optInt("micVolume", 70)
             micMonitorConfigured = root.has("micMonitor")
-            micMonitor = root.optBoolean("micMonitor", false)
+            micMonitorByUser = root.optBoolean("micMonitorByUser", false)
+            // 1.6.7 曾按设备类型自动写入 micMonitor=true，未经过用户手动选择；升级后统一回到默认关闭。
+            micMonitor = if (micMonitorByUser) root.optBoolean("micMonitor", false) else false
             tone = root.optInt("tone", 0)
             atmosphere = root.optString("atmosphere", "标准")
             singMode = root.optString("singMode", "普通演唱")
@@ -153,6 +158,7 @@ class KtvStore {
                 put("musicVolume", musicVolume)
                 put("micVolume", micVolume)
                 put("micMonitor", micMonitor)
+                put("micMonitorByUser", micMonitorByUser)
                 put("tone", tone)
                 put("atmosphere", atmosphere)
                 put("singMode", singMode)

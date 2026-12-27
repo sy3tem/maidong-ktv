@@ -11,7 +11,6 @@ import android.content.Context
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
-import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -618,12 +617,12 @@ class MainActivity : AppCompatActivity() {
 
     /**
      * 软件麦克风回馈（耳返/外放监听）配置：
-     * 手机/平板没有硬件混音通路，首次运行默认开启，由 App 把麦克风 PCM 送到扬声器；
-     * 电视/盒子默认关闭，避免与系统/功放的硬件混音叠加成双声。用户可在「声音设置」里改。
+     * 默认全部关闭（电视/盒子走硬件混音；手机/平板软件回馈延迟大、卡顿，不启用）。
+     * 仅在用户于「声音设置」里手动开启时才启用软件回馈（[KtvStore.micMonitorByUser]）。
      */
     private fun applyMicMonitorConfig() {
         if (!store.micMonitorConfigured) {
-            store.micMonitor = !isTelevisionDevice()
+            store.micMonitor = false
             store.micMonitorConfigured = true
             runCatching { saveState() }
         }
@@ -632,15 +631,6 @@ class MainActivity : AppCompatActivity() {
 
     /** 软件回馈增益：跟随麦克风音量(0..100)，上限 0.6 以降低外放啸叫风险。 */
     private fun micMonitorGain(): Float = (micVolume.coerceIn(0, 100) / 100f) * 0.6f
-
-    private fun isTelevisionDevice(): Boolean {
-        val pm = packageManager
-        if (pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
-            pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
-        ) return true
-        return (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
-            Configuration.UI_MODE_TYPE_TELEVISION
-    }
 
     private var micWatcherRegistered = false
 
@@ -10103,10 +10093,10 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             addView(title("切到点播歌曲时音量："))
             addView(choices(arrayOf("跟随上首音量", "跟随上首点播歌曲音量"), pendingOrderedVolumeMode) { pendingOrderedVolumeMode = it })
-            addView(title("麦克风软件回馈（耳返/外放监听）："))
-            addView(choices(arrayOf("开启（手机/平板软件回馈）", "关闭（电视/盒子硬件混音）"), if (pendingMicMonitor) 0 else 1) { pendingMicMonitor = it == 0 })
+            addView(title("麦克风软件回馈（耳返/外放监听，实验性）："))
+            addView(choices(arrayOf("开启（软件回馈，延迟较高）", "关闭（默认，硬件混音/不回馈）"), if (pendingMicMonitor) 0 else 1) { pendingMicMonitor = it == 0 })
             addView(TextView(this@MainActivity).apply {
-                text = "手机/平板没有硬件混音，开启后把麦克风声音送到扬声器（外放请调低音量避免啸叫）；电视/盒子若系统自身已混音请关闭。"
+                text = "默认关闭，电视/盒子由系统或功放硬件混音；开启后会把麦克风声音经 App 送到扬声器，手机/平板上有明显延迟，不建议开启。"
                 textSize = 11f
                 setTextColor(Color.parseColor("#99FFFFFF"))
                 setPadding(0, dp(2), dp(8), 0)
@@ -10137,6 +10127,7 @@ class MainActivity : AppCompatActivity() {
                 orderedVolumeMode = pendingOrderedVolumeMode
                 orderedVocalMode = pendingOrderedVocalMode
                 store.micMonitor = pendingMicMonitor
+                store.micMonitorByUser = true
                 store.micMonitorConfigured = true
                 micActivator.setMonitor(store.micMonitor, micMonitorGain())
                 applyPlaybackMode()
