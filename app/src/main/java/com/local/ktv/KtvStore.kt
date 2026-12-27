@@ -17,6 +17,12 @@ class KtvStore {
     @JvmField var vocalChannelMode = "自动"
     @JvmField var musicVolume = DEFAULT_MUSIC_VOLUME
     @JvmField var micVolume = 70
+
+    /** 软件麦克风回馈（耳返/外放监听）：手机/平板默认开，电视/盒子默认关（依赖硬件混音）。 */
+    @JvmField var micMonitor = false
+
+    /** state.json 里是否已写入过 micMonitor（区分“未配置”与“用户手动关闭”）。 */
+    @JvmField var micMonitorConfigured = false
     @JvmField var tone = 0
     @JvmField var atmosphere = "标准"
     @JvmField var singMode = "普通演唱"
@@ -72,6 +78,8 @@ class KtvStore {
             vocalChannelMode = root.optString("vocalChannelMode", "自动")
             musicVolume = root.optInt("musicVolume", DEFAULT_MUSIC_VOLUME)
             micVolume = root.optInt("micVolume", 70)
+            micMonitorConfigured = root.has("micMonitor")
+            micMonitor = root.optBoolean("micMonitor", false)
             tone = root.optInt("tone", 0)
             atmosphere = root.optString("atmosphere", "标准")
             singMode = root.optString("singMode", "普通演唱")
@@ -144,6 +152,7 @@ class KtvStore {
                 put("vocalChannelMode", vocalChannelMode)
                 put("musicVolume", musicVolume)
                 put("micVolume", micVolume)
+                put("micMonitor", micMonitor)
                 put("tone", tone)
                 put("atmosphere", atmosphere)
                 put("singMode", singMode)

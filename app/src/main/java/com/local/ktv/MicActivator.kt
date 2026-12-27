@@ -2,7 +2,9 @@ package com.local.ktv
 
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.util.Log
 
@@ -32,7 +34,32 @@ class MicActivator {
     /** 期望优先使用的输入设备; null = 跟随系统默认(自动切到外接)。 */
     @Volatile private var preferredInput: AudioDeviceInfo? = null
 
+    /**
+     * 软件麦克风回馈（耳返/外放监听）。
+     *
+     * 电视/投影盒子上麦克风回馈由系统/功放的**硬件混音**完成（App 只需占住输入通道），
+     * 而手机/平板没有这条硬件通路，必须由 App 自己把采集到的 PCM 播放出去，否则
+     * “唱歌声音从扬声器回馈”完全听不到。默认由 MainActivity 按设备类型决定是否开启：
+     * 手机/平板开、电视/盒子关（避免与硬件混音叠加成双声）。
+     */
+    @Volatile private var monitorEnabled = false
+    @Volatile private var monitorGain = 0.5f
+    @Volatile private var monitorTrack: AudioTrack? = null
+    private val monitorLock = Any()
+
     val isActive: Boolean get() = running && !paused
+
+    /** 设置软件回馈开关与增益(0..1)。关闭时立即释放 AudioTrack。 */
+    fun setMonitor(enabled: Boolean, gain: Float = monitorGain) {
+        monitorEnabled = enabled
+        monitorGain = gain.coerceIn(0f, 1f)
+        if (!enabled) releaseMonitorTrack()
+    }
+
+    /** 只更新回馈增益（麦克风音量变化时调用）。 */
+    fun setMonitorGain(gain: Float) {
+        monitorGain = gain.coerceIn(0f, 1f)
+    }
 
     /** 打开麦克风并保持占用。失败静默(设备无麦克风时不影响 App 使用)。 */
     @Synchronized
@@ -130,16 +157,18 @@ class MicActivator {
                 }
                 record = recorder
                 recorder.startRecording()
-                val buffer = ByteArray(minBuffer.coerceAtLeast(4096))
+                // 4KB≈128ms 的回馈延迟对耳返来说太钝；2KB≈64ms 更跟手，纯占通道时开销同样可忽略。
+                val buffer = ByteArray(minBuffer.coerceAtLeast(2048))
                 consecutiveFails = 0
                 while (running && !paused) {
-                    // 丢弃读到的数据, 目的仅是让麦克风输入通道保持打开。
+                    // 纯占通道时丢弃读到的数据；开启软件回馈时把 PCM 写到扬声器。
                     val read = recorder.read(buffer, 0, buffer.size)
                     if (read < 0) {
                         if (++consecutiveFails > 5) break
                         sleepQuietly(200)
                     } else {
                         consecutiveFails = 0
+                        if (read > 0) writeMonitor(buffer, read)
                     }
                 }
             } catch (e: Throwable) {
@@ -149,6 +178,63 @@ class MicActivator {
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
                 if (record === recorder) record = null
+                releaseMonitorTrack()
+            }
+        }
+    }
+
+    /** 把采集到的 PCM 缩放后写入 AudioTrack，实现手机/平板上的软件回馈。 */
+    private fun writeMonitor(buffer: ByteArray, length: Int) {
+        if (!monitorEnabled || paused || !running) return
+        val usable = length and 1.inv()
+        if (usable <= 0) return
+        scalePcm16InPlace(buffer, usable, monitorGain)
+        synchronized(monitorLock) {
+            if (!monitorEnabled || paused || !running) return
+            var track = monitorTrack
+            if (track == null) {
+                track = openMonitorTrack()
+                monitorTrack = track
+                if (track != null) runCatching { track.play() }
+            }
+            if (track != null) runCatching { track.write(buffer, 0, usable) }
+        }
+    }
+
+    /** 16kHz 单声道 PCM 输出；使用最老的 AudioTrack 构造器以兼容 minSdk 19。 */
+    @Suppress("DEPRECATION")
+    private fun openMonitorTrack(): AudioTrack? = runCatching {
+        val minBuffer = AudioTrack.getMinBufferSize(
+            16000,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuffer <= 0) return@runCatching null
+        val size = maxOf(minBuffer * 2, 4096)
+        val track = AudioTrack(
+            AudioManager.STREAM_MUSIC,
+            16000,
+            AudioFormat.CHANNEL_OUT_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+            size,
+            AudioTrack.MODE_STREAM,
+        )
+        if (track.state != AudioTrack.STATE_INITIALIZED) {
+            runCatching { track.release() }
+            null
+        } else {
+            track
+        }
+    }.getOrNull()
+
+    private fun releaseMonitorTrack() {
+        synchronized(monitorLock) {
+            val track = monitorTrack
+            monitorTrack = null
+            if (track != null) {
+                runCatching { track.pause() }
+                runCatching { track.flush() }
+                runCatching { track.release() }
             }
         }
     }
@@ -158,10 +244,31 @@ class MicActivator {
         record = null
         runCatching { r?.stop() }
         runCatching { r?.release() }
+        releaseMonitorTrack()
     }
 
     private fun sleepQuietly(ms: Long) {
         try { Thread.sleep(ms) } catch (ignored: InterruptedException) { Thread.currentThread().interrupt() }
+    }
+
+    companion object {
+        /**
+         * 就地缩放 16bit 小端 PCM（用于软件回馈增益/软限幅）。纯函数，便于 JVM 单测。
+         * [length] 按 2 字节对齐，末尾残留单字节不动。
+         */
+        @JvmStatic
+        fun scalePcm16InPlace(buffer: ByteArray, length: Int, gain: Float) {
+            val g = gain.coerceIn(0f, 1f)
+            if (g == 1f) return
+            var i = 0
+            while (i + 1 < length) {
+                val sample = ((buffer[i].toInt() and 0xff) or (buffer[i + 1].toInt() shl 8)).toShort().toInt()
+                val scaled = (sample * g).toInt().coerceIn(-32768, 32767)
+                buffer[i] = (scaled and 0xff).toByte()
+                buffer[i + 1] = ((scaled shr 8) and 0xff).toByte()
+                i += 2
+            }
+        }
     }
 }
 

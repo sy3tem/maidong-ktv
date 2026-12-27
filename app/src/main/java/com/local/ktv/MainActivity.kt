@@ -11,6 +11,7 @@ import android.content.Context
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.res.ColorStateList
+import android.content.res.Configuration
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -600,16 +601,55 @@ class MainActivity : AppCompatActivity() {
                 return
             }
         }
+        startMicActivation()
+    }
+
+    /**
+     * 权限已就绪后真正启动麦克风占用/回馈。
+     * 首次授权走 [onRequestPermissionsResult] 时也必须走这里（之前只在回调里 start()，
+     * 没有配置软件回馈、也没注册输入设备监听，导致首次授权后手机端仍然听不到回馈）。
+     */
+    private fun startMicActivation() {
+        applyMicMonitorConfig()
         micActivator.start()
         registerMicInputWatcher()
-        Log.i(TAG, "麦克风输入已激活(演唱输出通道占用)")
+        Log.i(TAG, "麦克风输入已激活(演唱输出通道占用, 软件回馈=${store.micMonitor})")
     }
+
+    /**
+     * 软件麦克风回馈（耳返/外放监听）配置：
+     * 手机/平板没有硬件混音通路，首次运行默认开启，由 App 把麦克风 PCM 送到扬声器；
+     * 电视/盒子默认关闭，避免与系统/功放的硬件混音叠加成双声。用户可在「声音设置」里改。
+     */
+    private fun applyMicMonitorConfig() {
+        if (!store.micMonitorConfigured) {
+            store.micMonitor = !isTelevisionDevice()
+            store.micMonitorConfigured = true
+            runCatching { saveState() }
+        }
+        micActivator.setMonitor(store.micMonitor, micMonitorGain())
+    }
+
+    /** 软件回馈增益：跟随麦克风音量(0..100)，上限 0.6 以降低外放啸叫风险。 */
+    private fun micMonitorGain(): Float = (micVolume.coerceIn(0, 100) / 100f) * 0.6f
+
+    private fun isTelevisionDevice(): Boolean {
+        val pm = packageManager
+        if (pm.hasSystemFeature(PackageManager.FEATURE_TELEVISION) ||
+            pm.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+        ) return true
+        return (resources.configuration.uiMode and Configuration.UI_MODE_TYPE_MASK) ==
+            Configuration.UI_MODE_TYPE_TELEVISION
+    }
+
+    private var micWatcherRegistered = false
 
     /**
      * 监听输入设备变化: 外接麦克风(USB 声卡/3.5mm 麦)插入时系统会把默认输入路由切到外接,
      * 原 AudioRecord 随之失效。检测到变化后重建占用, 让演唱输出通道跟随当前麦克风。
      */
     private fun registerMicInputWatcher() {
+        if (micWatcherRegistered) return
         val manager = audioManager ?: return
         if (Build.VERSION.SDK_INT >= 23) {
             manager.registerAudioDeviceCallback(ensureMicDeviceCallback(), null)
@@ -619,16 +659,19 @@ class MainActivity : AppCompatActivity() {
                 registerReceiver(micHotplugReceiver, filter)
             }
         }
+        micWatcherRegistered = true
     }
 
     private fun unregisterMicInputWatcher() {
-        val manager = audioManager ?: return
-        if (Build.VERSION.SDK_INT >= 23) {
+        if (!micWatcherRegistered) return
+        val manager = audioManager
+        if (manager != null && Build.VERSION.SDK_INT >= 23) {
             micDeviceCallback?.let { manager.unregisterAudioDeviceCallback(it) }
             micDeviceCallback = null
         } else {
             runCatching { unregisterReceiver(micHotplugReceiver) }
         }
+        micWatcherRegistered = false
     }
 
     /**
@@ -4131,6 +4174,7 @@ class MainActivity : AppCompatActivity() {
             put("vocalMode", if (originalVocal) "original" else "accompany")
             put("musicVolume", musicVolume)
             put("micVolume", micVolume)
+            put("micMonitor", store.micMonitor)
             // 均衡器状态(远程点歌页面的均衡器入口据此渲染频段)
             put("equalizer", equalizerJson())
         }
@@ -4331,6 +4375,7 @@ class MainActivity : AppCompatActivity() {
             if (vocal.isNotEmpty()) originalVocal = vocal == "original"
             music?.let { musicVolume = it }
             mic?.let { micVolume = it }
+            micActivator.setMonitorGain(micMonitorGain())
             applyPlaybackMode()
             playerController?.setVocalMode(originalVocal)
             saveState()
@@ -10029,6 +10074,7 @@ class MainActivity : AppCompatActivity() {
         var pendingOrderedSongOriginal = orderedSongOriginal
         var pendingOrderedVolumeMode = orderedVolumeMode
         var pendingOrderedVocalMode = orderedVocalMode
+        var pendingMicMonitor = store.micMonitor
         fun title(text: String) = TextView(this).apply {
             this.text = text; textSize = 16f; setTextColor(Color.WHITE); setPadding(0, dp(4), 0, 0)
         }
@@ -10057,6 +10103,14 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             addView(title("切到点播歌曲时音量："))
             addView(choices(arrayOf("跟随上首音量", "跟随上首点播歌曲音量"), pendingOrderedVolumeMode) { pendingOrderedVolumeMode = it })
+            addView(title("麦克风软件回馈（耳返/外放监听）："))
+            addView(choices(arrayOf("开启（手机/平板软件回馈）", "关闭（电视/盒子硬件混音）"), if (pendingMicMonitor) 0 else 1) { pendingMicMonitor = it == 0 })
+            addView(TextView(this@MainActivity).apply {
+                text = "手机/平板没有硬件混音，开启后把麦克风声音送到扬声器（外放请调低音量避免啸叫）；电视/盒子若系统自身已混音请关闭。"
+                textSize = 11f
+                setTextColor(Color.parseColor("#99FFFFFF"))
+                setPadding(0, dp(2), dp(8), 0)
+            })
         }
         val right = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -10082,6 +10136,9 @@ class MainActivity : AppCompatActivity() {
                 orderedSongOriginal = pendingOrderedSongOriginal
                 orderedVolumeMode = pendingOrderedVolumeMode
                 orderedVocalMode = pendingOrderedVocalMode
+                store.micMonitor = pendingMicMonitor
+                store.micMonitorConfigured = true
+                micActivator.setMonitor(store.micMonitor, micMonitorGain())
                 applyPlaybackMode()
                 saveState()
             }.create()
@@ -11124,7 +11181,7 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == REQUEST_MIC_PERMISSION && grantResults.size > 0 &&
             grantResults[0] == PackageManager.PERMISSION_GRANTED
         ) {
-            micActivator.start()
+            startMicActivation()
             Log.i(TAG, "麦克风权限已授予, 麦克风输入激活")
         } else if (requestCode == REQUEST_MIC_PERMISSION) {
             Log.w(TAG, "麦克风权限被拒绝: 部分设备将无麦克风演唱声音输出")
